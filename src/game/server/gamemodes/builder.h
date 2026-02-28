@@ -1,0 +1,150 @@
+/* Builder game mode for DDNet */  
+#ifndef GAME_SERVER_GAMEMODES_BUILDER_H  
+#define GAME_SERVER_GAMEMODES_BUILDER_H  
+  
+#include "DDRace.h"  
+#include <vector>
+#include <set>
+#include <utility> 
+#include <list>  
+#include <algorithm> 
+#include <queue>
+#include <unordered_map>
+class CBuilderBlock;
+class CBlockSelector;
+class CDoor;
+
+
+  
+class CGameControllerBuilder : public CGameControllerDDRace  
+{  
+private:  
+    // 跟踪每个玩家的当前武器状态  
+    int m_aPlayerLastWeapon[MAX_CLIENTS];  
+    bool m_aPlayerInBuildMode[MAX_CLIENTS];  
+    bool m_aPlayerInDemolishMode[MAX_CLIENTS];
+    bool m_aPlayerInSelectionMode[MAX_CLIENTS];  
+    int m_aPlayerSelectedBlockType[MAX_CLIENTS];  
+    vec2 m_aPlayerLockedPosition[MAX_CLIENTS];
+    int m_aPlayerSelectionExitTick[MAX_CLIENTS];
+
+    int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
+    const char* GetBlockTypeName(int BlockType);  
+    const char* GetBlockTypeDescription(int BlockType);  
+    void HandlePlayerBroadcast(int ClientId);  
+    bool IsPlayerHoveringBlockSelector(int ClientId);
+    int GetHoveredBlockType(int ClientId);
+      
+    // 预览实体管理  
+    std::vector<class CPreviewableEntity*> m_vpPlayerPreviewEntities[MAX_CLIENTS];  
+    vec2 m_aPlayerLastPlacePos[MAX_CLIENTS];
+
+    bool m_aPlayerNeedsNewPreview[MAX_CLIENTS];  
+    int m_aPlayerLastPlaceTick[MAX_CLIENTS];
+
+
+
+    void FindAndMergeOuterEdges(const std::vector<CBuilderBlock*>& Group, std::vector<std::pair<vec2, vec2>>& OutMergedEdges) const;
+    CBuilderBlock* FindGroupLeader(const std::vector<CBuilderBlock*>& MergedGroup) const;
+
+    bool m_bBlockGroupsDirty; 
+
+    // 轮廓数据统一管理  
+    std::map<CBuilderBlock*, std::vector<std::pair<vec2, vec2>>> m_BlockOutlines;  
+    std::map<CBuilderBlock*, int> m_BlockRenderStates; // 使用int而不是ERenderState避免循环依赖  
+
+    // 增量更新系统相关成员  
+    std::set<CBuilderBlock*> m_DirtyBlocks; // 记录需要更新的方块  
+    std::map<CBuilderBlock*, std::set<CBuilderBlock*>> m_CachedBlockGroups; // 缓存每个方块所属的组  
+    std::set<std::set<CBuilderBlock*>*> m_DirtyGroups; // 记录需要重新计算的组
+
+    // 新增：门实体管理
+    std::map<CBuilderBlock*, CDoor*> m_BlockDoorMap; // 方块到门实体的映射
+    std::vector<CDoor*> m_OrphanedDoors; // 孤立的门实体列表
+
+    // 网格空间索引 (Phase 1)
+    std::unordered_map<uint64_t, CBuilderBlock*> m_BlockGrid;
+
+    static uint64_t GridKey(int gx, int gy) { return ((uint64_t)(unsigned int)gx << 32) | (unsigned int)gy; }
+    static uint64_t PosToGridKey(vec2 Pos) { return GridKey((int)Pos.x / 32, (int)Pos.y / 32); }
+
+    // 分帧处理常量 (Phase 6)
+    static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 8;
+
+
+
+public:  
+    CGameControllerBuilder(class CGameContext *pGameServer);  
+    ~CGameControllerBuilder();  
+  
+    void OnCharacterSpawn(class CCharacter *pChr) override;  
+    void OnPlayerConnect(class CPlayer *pPlayer) override;  
+    void OnPlayerDisconnect(class CPlayer *pPlayer, const char *pReason) override;  
+    void Tick() override;  
+    void Snap(int SnappingClient) override;
+      
+    // 武器检测方法  
+    void CheckWeaponSwitch(class CCharacter *pChr);  
+    void EnterBuildMode(int ClientId);  
+    void ExitBuildMode(int ClientId);  
+    bool IsInBuildMode(int ClientId) const;  
+      
+    // 预览实体管理方法  
+    void CreateBuilderBlockPreview(int ClientId);  
+    void ClearPlayerPreviewEntities(int ClientId);  
+    void OnPreviewEntityDestroyed(int ClientId, class CPreviewableEntity *pEntity);  
+
+    void OnBuilderBlockPlaced(int ClientId, vec2 Pos);
+
+    // 拆除模式管理方法  
+    void EnterDemolishMode(int ClientId);  
+    void ExitDemolishMode(int ClientId);  
+    bool IsInDemolishMode(int ClientId) const;  
+    void CreateDemolishPreview(int ClientId);
+    void OnBuilderBlockDemolished(int ClientId, vec2 Pos);
+    void SetBlockGroupsDirty() { m_bBlockGroupsDirty = true; } 
+
+    const std::map<CBuilderBlock*, std::vector<std::pair<vec2, vec2>>>& GetBlockOutlines() const { return m_BlockOutlines; }  
+    void ClearBlockOutline(CBuilderBlock* pBlock);
+
+    void HandleF3Input(int ClientId);  
+    bool IsInSelectionMode(int ClientId) const;
+    // 方块选择模式管理方法  
+    void EnterSelectionMode(int ClientId);  
+    void ExitSelectionMode(int ClientId);  
+    void CreateBlockSelectionPreview(int ClientId);
+    void OnBlockTypeSelected(int ClientId, int BlockType);
+
+    void SendImmediateBroadcast(int ClientId);
+
+    int GetPlayerSelectionExitTick(int ClientId) const   
+    {   
+        if(ClientId < 0 || ClientId >= MAX_CLIENTS) return 0;  
+        return m_aPlayerSelectionExitTick[ClientId];   
+    }
+    
+    
+    // 增量更新系统方法  
+    void UpdateBlockGroups();
+    void UpdateBlockGroupsIncremental();  
+    void MarkBlockGroupDirty(CBuilderBlock* pBlock);  
+    void InvalidateBlockGroup(CBuilderBlock* pBlock);  
+    std::set<CBuilderBlock*> FindConnectedGroup(CBuilderBlock* pStartBlock);  
+    void ApplyGroupRenderState(const std::set<CBuilderBlock*>& Group);
+
+    // 新增：门实体管理方法
+    void CreateDoorForBlock(CBuilderBlock* pBlock);
+    void RemoveDoorForBlock(CBuilderBlock* pBlock);
+    void CleanupOrphanedDoors();
+    CDoor* GetDoorForBlock(CBuilderBlock* pBlock);
+
+    // 网格空间索引方法 (Phase 1)
+    void RegisterBlock(CBuilderBlock* pBlock);
+    void UnregisterBlock(CBuilderBlock* pBlock);
+    CBuilderBlock* GetBlockAtGrid(int gx, int gy);
+    CBuilderBlock* GetBlockAtPos(vec2 Pos);
+    bool IsBlockValid(CBuilderBlock* pBlock);
+    
+};  
+  
+#endif // GAME_SERVER_GAMEMODES_BUILDER_H

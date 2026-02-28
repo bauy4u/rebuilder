@@ -1,0 +1,1443 @@
+/* Builder game mode implementation */  
+#include "builder.h"  
+  
+#include <engine/server.h>  
+#include <engine/shared/config.h>  
+#include <game/server/entities/character.h>  
+#include <game/server/gamecontext.h>  
+#include <game/server/player.h>  
+#include <game/version.h>  
+#include "../entities/builder_block.h"  
+#include "../entities/demolish_preview.h"
+#include <game/mapitems.h>
+#include "../entities/block_selector.h"
+#include <engine/shared/protocolglue.h>
+#include <vector>
+#include <queue> 
+#include <cmath>
+  
+#define GAME_TYPE_NAME "Builder"  
+#define TEST_TYPE_NAME "TestBuilder"  
+  
+CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) :  
+    CGameControllerDDRace(pGameServer)  
+{  
+    // 设置游戏类型名称  
+    m_pGameType = g_Config.m_SvTestingCommands ? TEST_TYPE_NAME : GAME_TYPE_NAME;  
+    m_GameFlags = protocol7::GAMEFLAG_RACE; 
+    m_bBlockGroupsDirty = true;
+    m_DirtyBlocks.clear();
+    m_CachedBlockGroups.clear();
+    m_DirtyGroups.clear();
+    m_BlockDoorMap.clear();
+    m_OrphanedDoors.clear();
+    m_BlockGrid.clear();
+
+      
+    // 初始化玩家状态数组  
+    for(int i = 0; i < MAX_CLIENTS; i++)  
+    {  
+        m_aPlayerLastWeapon[i] = WEAPON_GUN;  
+        m_aPlayerInBuildMode[i] = false;  
+        m_vpPlayerPreviewEntities[i].clear();  
+        m_aPlayerLastPlacePos[i] = vec2(0, 0);
+        m_aPlayerInDemolishMode[i] = false;  
+        m_aPlayerInSelectionMode[i] = false;  
+        m_aPlayerSelectedBlockType[i] = 0; // 默认方块类型  
+        m_aPlayerLockedPosition[i] = vec2(0, 0);  
+        m_aPlayerBroadcastTick[i] = 0;  
+        m_aPlayerSelectionExitTick[i] = 0;
+
+    }  
+
+      
+    // 调试输出  
+    dbg_msg("builder", "Builder game mode initialized");  
+}  
+  
+CGameControllerBuilder::~CGameControllerBuilder()  
+{  
+    // 清理所有门实体映射  
+    for(auto& pair : m_BlockDoorMap)  
+    {  
+        if(pair.second)  
+        {  
+            pair.second->m_pOwner = nullptr;  
+            pair.second->Reset();  
+        }  
+    }  
+    m_BlockDoorMap.clear();
+    m_OrphanedDoors.clear();
+    m_BlockGrid.clear();
+}
+  
+void CGameControllerBuilder::OnCharacterSpawn(class CCharacter *pChr)  
+{  
+    // 调用父类方法  
+    CGameControllerDDRace::OnCharacterSpawn(pChr);  
+      
+    if(pChr && pChr->GetPlayer())  
+    {  
+        int ClientId = pChr->GetPlayer()->GetCid();  
+          
+        // 重置玩家状态  
+        m_aPlayerLastWeapon[ClientId] = WEAPON_GUN;  
+        m_aPlayerInBuildMode[ClientId] = true;  
+        m_aPlayerInDemolishMode[ClientId] = false;
+        m_aPlayerInSelectionMode[ClientId] = false; 
+	    m_aPlayerBroadcastTick[ClientId] = 0;  
+        m_aPlayerSelectionExitTick[ClientId] = 0;
+          
+        // 调试输出  
+        dbg_msg("builder", "Player %d spawned in Builder mode", ClientId);  
+    }  
+}  
+  
+void CGameControllerBuilder::OnPlayerConnect(class CPlayer *pPlayer)  
+{  
+    // 调用父类方法  
+    CGameControllerDDRace::OnPlayerConnect(pPlayer);  
+      
+    int ClientId = pPlayer->GetCid();  
+      
+    // 初始化新连接玩家的状态  
+    m_aPlayerLastWeapon[ClientId] = WEAPON_GUN;  
+    m_aPlayerInBuildMode[ClientId] = true;  
+    m_aPlayerInDemolishMode[ClientId] = false;
+    m_aPlayerInSelectionMode[ClientId] = false;  
+    m_aPlayerSelectedBlockType[ClientId] = 0;
+    m_aPlayerBroadcastTick[ClientId] = 0;  
+    m_aPlayerSelectionExitTick[ClientId] = 0;
+      
+    // 发送欢迎消息   
+}  
+  
+void CGameControllerBuilder::OnPlayerDisconnect(class CPlayer *pPlayer, const char *pReason)  
+{  
+    // 调用父类方法  
+    CGameControllerDDRace::OnPlayerDisconnect(pPlayer, pReason);  
+      
+    int ClientId = pPlayer->GetCid();  
+      
+    // 清理断开连接玩家的状态和预览实体  
+    ClearPlayerPreviewEntities(ClientId);  
+    m_aPlayerLastWeapon[ClientId] = WEAPON_GUN;  
+    m_aPlayerInBuildMode[ClientId] = false;  
+    m_aPlayerInDemolishMode[ClientId] = false;
+    m_aPlayerInSelectionMode[ClientId] = false;
+    m_aPlayerBroadcastTick[ClientId] = 0;
+    m_aPlayerSelectionExitTick[ClientId] = 0;
+}   
+  
+void CGameControllerBuilder::Tick()  
+{  
+    // 调用父类Tick  
+    CGameControllerDDRace::Tick();
+
+    if(m_bBlockGroupsDirty)
+    {
+        // 先重置标记，UpdateBlockGroupsIncremental会在未处理完时重新设置
+        m_bBlockGroupsDirty = false;
+        UpdateBlockGroupsIncremental();
+    }
+
+    // 集中处理冰冻方块：遍历角色一次，查网格附近冰冻方块 (Phase 7)
+    for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+        pChar; pChar = (CCharacter *)pChar->TypeNext())
+    {
+        if(!pChar->IsAlive())
+            continue;
+        vec2 CharPos = pChar->GetPos();
+        int gx = (int)CharPos.x / 32;
+        int gy = (int)CharPos.y / 32;
+        // 检查3x3网格范围内的冰冻方块
+        for(int dx = -1; dx <= 1; dx++)
+        {
+            for(int dy = -1; dy <= 1; dy++)
+            {
+                CBuilderBlock* pBlock = GetBlockAtGrid(gx + dx, gy + dy);
+                if(pBlock && pBlock->IsPlaced() && pBlock->GetBlockType() == 1)
+                {
+                    float Dist = distance(CharPos, pBlock->GetPos());
+                    if(Dist < 22.0f)
+                    {
+                        pChar->Freeze(3);
+                    }
+                }
+            }
+        }
+    }
+
+    // 检查所有玩家的武器切换  
+    for(int i = 0; i < MAX_CLIENTS; i++)  
+    {  
+        CPlayer *pPlayer = GameServer()->m_apPlayers[i];  
+        if(!pPlayer)  
+            continue;  
+              
+        CCharacter *pChr = pPlayer->GetCharacter();  
+        if(!pChr)  
+            continue;  
+        if(m_aPlayerInSelectionMode[i])  
+        {  
+            pChr->SetPosition(m_aPlayerLockedPosition[i]);  
+            pChr->SetVelocity(vec2(0, 0)); // 停止移动  
+        }  
+              
+        CheckWeaponSwitch(pChr);  
+          
+        // 处理延迟创建预览实体  
+        if(m_aPlayerNeedsNewPreview[i] &&   
+           Server()->Tick() - m_aPlayerLastPlaceTick[i] > Server()->TickSpeed() / 10) // 0.1秒延迟  
+        {  
+            m_aPlayerNeedsNewPreview[i] = false;  
+            if(IsInBuildMode(i))  
+            {  
+                CreateBuilderBlockPreview(i);  
+            } 
+            else if(IsInDemolishMode(i))  
+            {  
+                CreateDemolishPreview(i);  
+            }  
+        }  
+        HandlePlayerBroadcast(i);
+    }  
+
+}
+  
+void CGameControllerBuilder::CheckWeaponSwitch(class CCharacter *pChr)  
+{  
+    if(!pChr || !pChr->GetPlayer())  
+        return;  
+          
+    int ClientId = pChr->GetPlayer()->GetCid();  
+    int CurrentWeapon = pChr->GetActiveWeapon();  
+      
+    // 检查武器是否发生变化  
+    if(CurrentWeapon != m_aPlayerLastWeapon[ClientId])  
+    {  
+        // 武器切换到枪械 - 进入建造模式  
+        if(CurrentWeapon == WEAPON_GUN && !IsInBuildMode(ClientId))  
+        {  
+            // 如果在拆除模式，先退出  
+            if(IsInDemolishMode(ClientId))  
+                ExitDemolishMode(ClientId);  
+            EnterBuildMode(ClientId);  
+        }  
+        // 武器切换到锤子 - 进入拆除模式  
+        else if(CurrentWeapon == WEAPON_HAMMER && !IsInDemolishMode(ClientId))  
+        {  
+            // 如果在建造模式，先退出  
+            if(IsInBuildMode(ClientId))  
+                ExitBuildMode(ClientId);  
+            EnterDemolishMode(ClientId);  
+        }  
+        // 武器从枪械切换到其他武器 - 退出建造模式  
+        else if(m_aPlayerLastWeapon[ClientId] == WEAPON_GUN && IsInBuildMode(ClientId))  
+        {  
+            ExitBuildMode(ClientId);  
+        }  
+        // 武器从锤子切换到其他武器 - 退出拆除模式  
+        else if(m_aPlayerLastWeapon[ClientId] == WEAPON_HAMMER && IsInDemolishMode(ClientId))  
+        {  
+            ExitDemolishMode(ClientId);  
+        }  
+          
+        // 更新记录的武器状态  
+        m_aPlayerLastWeapon[ClientId] = CurrentWeapon;  
+    }  
+}
+  
+void CGameControllerBuilder::EnterBuildMode(int ClientId)  
+{  
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
+        return;  
+          
+    m_aPlayerInBuildMode[ClientId] = true;  
+      
+    // 创建Builder方块预览  
+    CreateBuilderBlockPreview(ClientId);  
+      
+    // 发送建造模式提示  
+    m_aPlayerBroadcastTick[ClientId] = 0; // 重置计时器强制立即更新  
+    HandlePlayerBroadcast(ClientId);  
+      
+    // 调试输出  
+    dbg_msg("builder", "Player %d entered build mode", ClientId);  
+} 
+  
+void CGameControllerBuilder::ExitBuildMode(int ClientId)    
+{    
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)    
+        return;    
+            
+    m_aPlayerInBuildMode[ClientId] = false;    
+      
+    // 如果玩家在选择模式，也要退出选择模式  
+    if(m_aPlayerInSelectionMode[ClientId])  
+    {  
+        ExitSelectionMode(ClientId);  
+    }  
+        
+    // 清理预览实体    
+    ClearPlayerPreviewEntities(ClientId);    
+        
+    // 发送退出建造模式提示    
+    m_aPlayerBroadcastTick[ClientId] = 0; // 重置计时器强制立即更新  
+    HandlePlayerBroadcast(ClientId);  
+        
+    // 调试输出    
+    dbg_msg("builder", "Player %d exited build mode", ClientId);    
+}
+
+bool CGameControllerBuilder::IsInBuildMode(int ClientId) const  
+{  
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
+        return false;  
+          
+    return m_aPlayerInBuildMode[ClientId];  
+}
+
+void CGameControllerBuilder::CreateBuilderBlockPreview(int ClientId)  
+{  
+    CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];  
+    if(!pPlayer || !pPlayer->GetCharacter())  
+        return;  
+      
+    ClearPlayerPreviewEntities(ClientId);  
+      
+    vec2 StartPos = (m_aPlayerLastPlacePos[ClientId].x != 0 || m_aPlayerLastPlacePos[ClientId].y != 0)   
+                    ? m_aPlayerLastPlacePos[ClientId]   
+                    : pPlayer->GetCharacter()->GetPos();  
+      
+    // 使用玩家选中的方块类型  
+    int SelectedBlockType = m_aPlayerSelectedBlockType[ClientId];  
+    CBuilderBlock *pBlock = new CBuilderBlock(&GameServer()->m_World, StartPos, ClientId, SelectedBlockType);  
+      
+    m_vpPlayerPreviewEntities[ClientId].push_back(pBlock);  
+}
+  
+void CGameControllerBuilder::ClearPlayerPreviewEntities(int ClientId)
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return;
+
+	// 安全地销毁所有预览状态的实体
+	for(auto it = m_vpPlayerPreviewEntities[ClientId].begin();
+		it != m_vpPlayerPreviewEntities[ClientId].end();)
+	{
+		CPreviewableEntity *pEntity = *it;
+
+		// 添加多重安全检查
+		if(pEntity &&
+			!pEntity->IsMarkedForDestroy() &&
+			pEntity->IsPreview())
+		{
+			pEntity->CancelPreview();
+			it = m_vpPlayerPreviewEntities[ClientId].erase(it);
+		}
+		else
+		{
+			// 如果实体已经无效，直接从列表移除
+			it = m_vpPlayerPreviewEntities[ClientId].erase(it);
+		}
+	}
+}
+  
+void CGameControllerBuilder::OnPreviewEntityDestroyed(int ClientId, CPreviewableEntity *pEntity)  
+{  
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
+        return;  
+          
+    // 从预览实体列表中移除  
+    auto &playerEntities = m_vpPlayerPreviewEntities[ClientId];  
+    playerEntities.erase(  
+        std::remove(playerEntities.begin(), playerEntities.end(), pEntity),  
+        playerEntities.end()  
+    );  
+}
+
+void CGameControllerBuilder::OnBuilderBlockPlaced(int ClientId, vec2 Pos)
+{
+    dbg_msg("builder", "OnBuilderBlockPlaced called for client %d at %f,%f", ClientId, Pos.x, Pos.y);
+
+    // 通过网格索引 O(1) 找到新放置的方块
+    CBuilderBlock* pNewBlock = GetBlockAtPos(Pos);
+
+    if(pNewBlock && pNewBlock->HasCollision())
+    {
+        CreateDoorForBlock(pNewBlock);
+    }  
+      
+    // 标记新方块及其邻居为脏方块  
+    if(pNewBlock)  
+    {  
+        MarkBlockGroupDirty(pNewBlock);  
+          
+        // 同时标记所有邻居方块为脏方块  
+        std::vector<CBuilderBlock*> Neighbors = pNewBlock->FindAdjacentBlocks();  
+        for(CBuilderBlock* pNeighbor : Neighbors)  
+        {  
+            MarkBlockGroupDirty(pNeighbor);  
+        }  
+          
+        m_bBlockGroupsDirty = true;  
+    }  
+      
+    // 记录放置位置    
+    m_aPlayerLastPlacePos[ClientId] = Pos;    
+        
+    // 简单地清空预览列表    
+    m_vpPlayerPreviewEntities[ClientId].clear();    
+        
+    // 立即创建新的预览实体，移除延迟机制    
+    if(IsInBuildMode(ClientId))    
+    {    
+        CreateBuilderBlockPreview(ClientId);    
+    }    
+}
+
+
+
+
+// +++ ADD: 实现 FindGroupLeader (直接从 builder_block.cpp 移动过来) +++
+CBuilderBlock* CGameControllerBuilder::FindGroupLeader(const std::vector<CBuilderBlock*>& MergedGroup) const
+{
+    CBuilderBlock* Leader = nullptr;
+    vec2 MinPos(999999, 999999);
+
+    for(CBuilderBlock* pBlock : MergedGroup)
+    {
+        vec2 BlockPos = pBlock->GetPos();
+        // 选择位置最小的方块作为组长（左上角优先）
+        if(BlockPos.y < MinPos.y || (BlockPos.y == MinPos.y && BlockPos.x < MinPos.x))
+        {
+            MinPos = BlockPos;
+            Leader = pBlock;
+        }
+    }
+    return Leader;
+}
+
+// +++ ADD: 实现全新的、核心的合并组更新逻辑 +++
+void CGameControllerBuilder::UpdateBlockGroups()    
+{    
+    // 清理所有轮廓数据  
+    m_BlockOutlines.clear();  
+    m_BlockRenderStates.clear();  
+      
+    // 1. 收集所有已放置且未标记销毁的方块实体    
+    std::vector<CBuilderBlock*> AllBlocks;    
+    for(CBuilderBlock *pBlock = (CBuilderBlock *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP); pBlock; pBlock = (CBuilderBlock *)pBlock->TypeNext())    
+    {    
+        // 确保它是一个真正的 CBuilderBlock，已经被玩家放置，且未标记为销毁    
+        if(pBlock->IsPlaced() && !pBlock->IsMarkedForDestroy())    
+        {    
+            // 额外检查：确保对象指针有效  
+            if(pBlock != nullptr)  
+            {  
+                AllBlocks.push_back(pBlock);    
+            }  
+        }    
+    }    
+  
+    // 2. 使用一个集合来跟踪已经处理过的方块，避免重复计算    
+    std::set<CBuilderBlock*> VisitedBlocks;    
+  
+    // 3. 遍历所有方块，寻找未被访问过的方块作为新"岛屿"的起点    
+    for(CBuilderBlock* pStartBlock : AllBlocks)    
+    {    
+        // 如果这个方块已经被之前的某个组包含了，就跳过它    
+        if(VisitedBlocks.count(pStartBlock))    
+            continue;    
+  
+        // 4. 从起点开始，使用广度优先搜索(BFS)来找到所有相连的方块（一个完整的"岛屿"）    
+        std::vector<CBuilderBlock*> CurrentGroup;    
+        std::queue<CBuilderBlock*> SearchQueue;    
+  
+        // 初始化搜索    
+        SearchQueue.push(pStartBlock);    
+        VisitedBlocks.insert(pStartBlock);    
+  
+        while(!SearchQueue.empty())    
+        {    
+            CBuilderBlock* pCurrent = SearchQueue.front();    
+            SearchQueue.pop();    
+            CurrentGroup.push_back(pCurrent);    
+  
+            // 查找当前方块的所有邻居    
+            std::vector<CBuilderBlock*> Neighbors = pCurrent->FindAdjacentBlocks();    
+            for(CBuilderBlock* pNeighbor : Neighbors)    
+            {    
+                // 如果邻居还没有被访问过，就将它加入队列和已访问集合    
+                if(VisitedBlocks.find(pNeighbor) == VisitedBlocks.end())    
+                {    
+                    VisitedBlocks.insert(pNeighbor);    
+                    SearchQueue.push(pNeighbor);    
+                }    
+            }    
+        }    
+  
+        // 5. BFS结束，`CurrentGroup` 现在包含了一个完整的连接组件。现在来处理这个组。    
+        if(CurrentGroup.size() == 1)    
+        {    
+            // 情况A：这个组只有一个方块，它是孤立的。    
+            // 将其状态设置为独立渲染。  
+            if(CurrentGroup[0] && CurrentGroup[0]->IsPlaced() && !CurrentGroup[0]->IsMarkedForDestroy())  
+            {  
+                m_BlockRenderStates[CurrentGroup[0]] = CBuilderBlock::RENDER_INDIVIDUAL;  
+                CurrentGroup[0]->SetStateIndividual();    
+            }  
+        }    
+        else    
+        {    
+            // 情况B：这个组有多个方块，需要合并渲染。    
+                
+            // 调用新的、更智能的边合并函数来计算出干净、连续的轮廓线。    
+            std::vector<std::pair<vec2, vec2>> MergedOuterEdges;    
+            FindAndMergeOuterEdges(CurrentGroup, MergedOuterEdges);  
+  
+            // 添加调试信息  
+
+  
+            // 从组中选举一个"组长"，它将负责绘制整个轮廓。    
+            CBuilderBlock* pLeader = FindGroupLeader(CurrentGroup);    
+            if(pLeader && pLeader->IsPlaced() && !pLeader->IsMarkedForDestroy())    
+            {    
+                // 再次验证组长对象的有效性  
+                bool isLeaderValid = false;  
+                for(CBuilderBlock *pBlock = (CBuilderBlock *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);  
+                    pBlock; pBlock = (CBuilderBlock *)pBlock->TypeNext())  
+                {  
+                    if(pBlock == pLeader && pBlock->IsPlaced() && !pBlock->IsMarkedForDestroy())  
+                    {  
+                        isLeaderValid = true;  
+                        break;  
+                    }  
+                }  
+                  
+                if(isLeaderValid && !MergedOuterEdges.empty())  
+                {  
+                    // 将轮廓数据存储在控制器中，而不是方块对象中  
+                    m_BlockOutlines[pLeader] = MergedOuterEdges;  
+                    m_BlockRenderStates[pLeader] = CBuilderBlock::RENDER_AS_LEADER;  
+                      
+                    // 设置渲染状态并预分配LaserIds
+                    pLeader->SetStateAsLeader(MergedOuterEdges);
+                      
+
+                }  
+                else if(isLeaderValid)  
+                {  
+                    // 如果没有轮廓数据，设置为独立渲染  
+                    m_BlockRenderStates[pLeader] = CBuilderBlock::RENDER_INDIVIDUAL;  
+                    pLeader->SetStateIndividual();  
+ 
+                }  
+            }  
+  
+            // 将组里所有其他的方块都设置为"成员"状态，这样它们就不会自己渲染了。    
+            for(CBuilderBlock* pMember : CurrentGroup)    
+            {    
+                if(pMember != pLeader && pMember && !pMember->IsMarkedForDestroy())    
+                {    
+                    // 三重检查：确保对象仍然有效且已放置  
+                    if(pMember->IsPlaced() && !pMember->IsMarkedForDestroy())  
+                    {  
+                        // 验证对象仍然存在于游戏世界中  
+                        bool isMemberValid = false;  
+                        for(CBuilderBlock *pBlock = (CBuilderBlock *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);  
+                            pBlock; pBlock = (CBuilderBlock *)pBlock->TypeNext())  
+                        {  
+                            if(pBlock == pMember && pBlock->IsPlaced() && !pMember->IsMarkedForDestroy())  
+                            {  
+                                isMemberValid = true;  
+                                break;  
+                            }  
+                        }  
+                          
+                        if(isMemberValid)  
+                        {  
+                            m_BlockRenderStates[pMember] = CBuilderBlock::RENDER_AS_MEMBER;  
+                            pMember->SetStateAsMember();  
+                        }  
+                    }  
+                }    
+            }    
+        }    
+    }    
+}
+
+void CGameControllerBuilder::FindAndMergeOuterEdges(const std::vector<CBuilderBlock*>& Group, std::vector<std::pair<vec2, vec2>>& OutMergedEdges) const
+{
+    OutMergedEdges.clear();
+    if(Group.empty())
+        return;
+
+    // 坐标转整数key（坐标都是16的倍数）
+    auto PointKey = [](vec2 p) -> uint64_t {
+        int32_t ix = (int32_t)(p.x * 2.0f); // *2避免精度丢失
+        int32_t iy = (int32_t)(p.y * 2.0f);
+        return ((uint64_t)(uint32_t)ix << 32) | (uint32_t)iy;
+    };
+    // 无方向边key：始终小key在前
+    auto EdgeKey = [&](vec2 a, vec2 b) -> std::pair<uint64_t, uint64_t> {
+        uint64_t ka = PointKey(a), kb = PointKey(b);
+        return ka < kb ? std::make_pair(ka, kb) : std::make_pair(kb, ka);
+    };
+
+    // --- 步骤 1+2: 收集边并用哈希计数，count==1为外边 ---
+    struct EdgeKeyHash {
+        size_t operator()(const std::pair<uint64_t, uint64_t>& k) const {
+            return std::hash<uint64_t>()(k.first) ^ (std::hash<uint64_t>()(k.second) * 2654435761ULL);
+        }
+    };
+    // 存储边数据: edge_key -> {vec2 a, vec2 b, count}
+    struct EdgeData { vec2 a, b; int count; };
+    std::unordered_map<std::pair<uint64_t,uint64_t>, EdgeData, EdgeKeyHash> EdgeMap;
+
+    for(const auto* pBlock : Group)
+    {
+        vec2 Pos = pBlock->GetPos();
+        vec2 Corners[4] = {
+            Pos + vec2(-16.0f, -16.0f),
+            Pos + vec2( 16.0f, -16.0f),
+            Pos + vec2( 16.0f,  16.0f),
+            Pos + vec2(-16.0f,  16.0f)
+        };
+        for(int i = 0; i < 4; ++i)
+        {
+            vec2 a = Corners[i], b = Corners[(i + 1) % 4];
+            auto ek = EdgeKey(a, b);
+            auto it = EdgeMap.find(ek);
+            if(it == EdgeMap.end())
+                EdgeMap[ek] = {a, b, 1};
+            else
+                it->second.count++;
+        }
+    }
+
+    // 收集外边（count==1）
+    std::vector<std::pair<vec2, vec2>> OuterEdges;
+    OuterEdges.reserve(EdgeMap.size());
+    for(auto& kv : EdgeMap)
+    {
+        if(kv.second.count == 1)
+            OuterEdges.push_back({kv.second.a, kv.second.b});
+    }
+
+    if(OuterEdges.empty()) return;
+
+    // --- 步骤 3: 用端点邻接表做 O(1) 路径拼接 ---
+    // 邻接表: point_key -> list of edge indices
+    std::unordered_multimap<uint64_t, int> Adjacency;
+    std::vector<bool> Used(OuterEdges.size(), false);
+    for(int i = 0; i < (int)OuterEdges.size(); i++)
+    {
+        Adjacency.insert({PointKey(OuterEdges[i].first), i});
+        Adjacency.insert({PointKey(OuterEdges[i].second), i});
+    }
+
+    for(int startIdx = 0; startIdx < (int)OuterEdges.size(); startIdx++)
+    {
+        if(Used[startIdx]) continue;
+        Used[startIdx] = true;
+
+        std::list<vec2> Path;
+        Path.push_back(OuterEdges[startIdx].first);
+        Path.push_back(OuterEdges[startIdx].second);
+
+        // 向后扩展
+        bool Extended = true;
+        while(Extended)
+        {
+            Extended = false;
+            uint64_t backKey = PointKey(Path.back());
+            auto range = Adjacency.equal_range(backKey);
+            for(auto it = range.first; it != range.second; ++it)
+            {
+                int idx = it->second;
+                if(Used[idx]) continue;
+                Used[idx] = true;
+                Extended = true;
+                uint64_t pk1 = PointKey(OuterEdges[idx].first);
+                if(pk1 == backKey)
+                    Path.push_back(OuterEdges[idx].second);
+                else
+                    Path.push_back(OuterEdges[idx].first);
+                break;
+            }
+        }
+        // 向前扩展
+        Extended = true;
+        while(Extended)
+        {
+            Extended = false;
+            uint64_t frontKey = PointKey(Path.front());
+            auto range = Adjacency.equal_range(frontKey);
+            for(auto it = range.first; it != range.second; ++it)
+            {
+                int idx = it->second;
+                if(Used[idx]) continue;
+                Used[idx] = true;
+                Extended = true;
+                uint64_t pk1 = PointKey(OuterEdges[idx].first);
+                if(pk1 == frontKey)
+                    Path.push_front(OuterEdges[idx].second);
+                else
+                    Path.push_front(OuterEdges[idx].first);
+                break;
+            }
+        }
+        
+        // --- 步骤 4: 绝对健壮的路径简化 (这部分逻辑也是正确的) ---
+        if(Path.size() <= 2)
+        {
+            if(Path.size() == 2) OutMergedEdges.push_back({Path.front(), Path.back()});
+            continue;
+        }
+
+        bool Simplified = true;
+        while(Simplified)
+        {
+            Simplified = false;
+            if(Path.size() < 3) break;
+            
+            auto It = std::next(Path.begin());
+            while(It != Path.end() && std::next(It) != Path.end())
+            {
+                vec2 P = *std::prev(It);
+                vec2 C = *It;
+                vec2 N = *std::next(It);
+
+                // 使用向量叉乘的思路判断共线性，对浮点数更稳定
+                vec2 V1 = C - P;
+                vec2 V2 = N - C;
+                if(fabs(V1.x * V2.y - V1.y * V2.x) < 0.1) // 叉乘结果接近0则共线
+                {
+                    It = Path.erase(It);
+                    Simplified = true;
+                }
+                else
+                {
+                    ++It;
+                }
+            }
+        }
+
+        for(auto It = Path.begin(); std::next(It) != Path.end(); ++It)
+        {
+            OutMergedEdges.push_back({*It, *std::next(It)});
+        }
+    }
+}
+
+void CGameControllerBuilder::EnterDemolishMode(int ClientId)  
+{  
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
+        return;  
+          
+    m_aPlayerInDemolishMode[ClientId] = true;  
+      
+    // 创建拆除预览  
+    CreateDemolishPreview(ClientId);  
+      
+    // 发送拆除模式提示  
+    m_aPlayerBroadcastTick[ClientId] = 0; // 重置计时器强制立即更新  
+    HandlePlayerBroadcast(ClientId);  
+      
+    // 调试输出  
+    dbg_msg("builder", "Player %d entered demolish mode", ClientId);  
+}  
+  
+void CGameControllerBuilder::ExitDemolishMode(int ClientId)  
+{  
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
+        return;  
+          
+    m_aPlayerInDemolishMode[ClientId] = false;  
+      
+    // 清理预览实体  
+    ClearPlayerPreviewEntities(ClientId);  
+      
+    // 发送退出拆除模式提示  
+    m_aPlayerBroadcastTick[ClientId] = 0; // 重置计时器强制立即更新  
+    HandlePlayerBroadcast(ClientId);  
+      
+    // 调试输出  
+    dbg_msg("builder", "Player %d exited demolish mode", ClientId);  
+}  
+  
+bool CGameControllerBuilder::IsInDemolishMode(int ClientId) const  
+{  
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
+        return false;  
+          
+    return m_aPlayerInDemolishMode[ClientId];  
+}  
+  
+void CGameControllerBuilder::CreateDemolishPreview(int ClientId)    
+{    
+    CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];    
+    if(!pPlayer || !pPlayer->GetCharacter())    
+        return;    
+        
+    ClearPlayerPreviewEntities(ClientId);    
+        
+    // 使用和建造模式相同的逻辑  
+    vec2 StartPos = (m_aPlayerLastPlacePos[ClientId].x != 0 || m_aPlayerLastPlacePos[ClientId].y != 0)     
+                    ? m_aPlayerLastPlacePos[ClientId]     
+                    : pPlayer->GetCharacter()->GetPos();    
+        
+    CDemolishPreview *pDemolishPreview = new CDemolishPreview(&GameServer()->m_World, StartPos, ClientId);    
+    m_vpPlayerPreviewEntities[ClientId].push_back(pDemolishPreview);    
+}
+
+void CGameControllerBuilder::ClearBlockOutline(CBuilderBlock* pBlock)  
+{  
+    if(pBlock)  
+    {  
+        m_BlockOutlines.erase(pBlock);  
+        m_BlockRenderStates.erase(pBlock);  
+    }  
+}
+
+void CGameControllerBuilder::OnBuilderBlockDemolished(int ClientId, vec2 Pos)
+{
+    dbg_msg("builder", "OnBuilderBlockDemolished called for client %d at %f,%f", ClientId, Pos.x, Pos.y);
+
+    // 通过网格索引 O(1) 标记拆除位置邻居为脏方块
+    int gx = (int)Pos.x / 32;
+    int gy = (int)Pos.y / 32;
+    static const int dx[] = {0, 1, 0, -1};
+    static const int dy[] = {-1, 0, 1, 0};
+    for(int i = 0; i < 4; i++)
+    {
+        CBuilderBlock* pNeighbor = GetBlockAtGrid(gx + dx[i], gy + dy[i]);
+        if(pNeighbor && pNeighbor->IsPlaced() && !pNeighbor->IsMarkedForDestroy())
+            MarkBlockGroupDirty(pNeighbor);
+    }  
+          
+    // 标记方块组合需要更新      
+    m_bBlockGroupsDirty = true;      
+          
+    // 记录拆除位置      
+    m_aPlayerLastPlacePos[ClientId] = Pos;      
+          
+    // 简单地清空预览列表      
+    m_vpPlayerPreviewEntities[ClientId].clear();      
+          
+    // 立即创建新的预览实体，和建造模式一样      
+    if(IsInDemolishMode(ClientId))      
+    {      
+        CreateDemolishPreview(ClientId);      
+    }      
+}
+void CGameControllerBuilder::HandleF3Input(int ClientId)  
+{  
+    // 切换选择模式状态  
+    if(m_aPlayerInSelectionMode[ClientId])  
+    {  
+        ExitSelectionMode(ClientId);  
+    }  
+    else  
+    {  
+        EnterSelectionMode(ClientId);  
+    }  
+} 
+  
+bool CGameControllerBuilder::IsInSelectionMode(int ClientId) const  
+{  
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
+        return false;  
+    return m_aPlayerInSelectionMode[ClientId];  
+}
+
+void CGameControllerBuilder::EnterSelectionMode(int ClientId)  
+{  
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
+        return;  
+      
+    CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];  
+    if(!pPlayer || !pPlayer->GetCharacter())  
+        return;  
+      
+    m_aPlayerInSelectionMode[ClientId] = true;  
+      
+    // 记录玩家当前位置，用于位置锁定  
+    m_aPlayerLockedPosition[ClientId] = pPlayer->GetCharacter()->GetPos();  
+      
+    // 清理现有的预览实体  
+    ClearPlayerPreviewEntities(ClientId);  
+      
+    // 创建方块选择预览  
+    CreateBlockSelectionPreview(ClientId);  
+      
+    // 发送进入选择模式提示   
+      
+    // 调试输出  
+    dbg_msg("builder", "Player %d entered selection mode at %f,%f",   
+            ClientId, m_aPlayerLockedPosition[ClientId].x, m_aPlayerLockedPosition[ClientId].y);  
+}  
+  
+void CGameControllerBuilder::ExitSelectionMode(int ClientId)  
+{  
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
+        return;  
+      
+    m_aPlayerInSelectionMode[ClientId] = false;  
+      
+    // 清理选择预览实体  
+    ClearPlayerPreviewEntities(ClientId);  
+      
+    // 如果仍在建造模式，重新创建建造预览  
+    if(IsInBuildMode(ClientId))  
+    {  
+        CreateBuilderBlockPreview(ClientId);  
+          
+        // 为新创建的预览实体设置冷却  
+
+    }  
+      
+    // 发送退出选择模式提示  
+    m_aPlayerBroadcastTick[ClientId] = 0;  
+    HandlePlayerBroadcast(ClientId);  
+      
+    dbg_msg("builder", "Player %d exited selection mode", ClientId);  
+}
+
+void CGameControllerBuilder::CreateBlockSelectionPreview(int ClientId)    
+{    
+    CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];    
+    if(!pPlayer || !pPlayer->GetCharacter())    
+        return;    
+        
+    // 清理现有预览实体    
+    ClearPlayerPreviewEntities(ClientId);    
+        
+    vec2 PlayerPos = m_aPlayerLockedPosition[ClientId];  
+    float Radius = 200.0f; // 圆弧半径  
+    int NumBlocks = CBlockSelector::GetNumBlockTypes(); // 动态获取方块类型数量  
+      
+    // 计算起始角度，使圆弧在玩家上方居中  
+    float StartAngle = -90.0f - (NumBlocks - 1) * 15.0f;  
+      
+    for(int blockType = 0; blockType < NumBlocks; blockType++)    
+    {    
+        float Angle = StartAngle + blockType * 30.0f; // 每个方块相隔30度  
+        float AngleRad = Angle * pi / 180.0f;  
+          
+        vec2 SelectorPos = PlayerPos + vec2(  
+            cos(AngleRad) * Radius,  
+            sin(AngleRad) * Radius  
+        );  
+            
+        CBlockSelector *pSelector = new CBlockSelector(&GameServer()->m_World, SelectorPos, ClientId, blockType);    
+        m_vpPlayerPreviewEntities[ClientId].push_back(pSelector);    
+    }    
+        
+    dbg_msg("builder", "Created %d block selectors in arc formation for player %d", NumBlocks, ClientId);    
+}
+
+void CGameControllerBuilder::OnBlockTypeSelected(int ClientId, int BlockType)    
+{    
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)    
+        return;    
+            
+    // 设置玩家选中的方块类型    
+    m_aPlayerSelectedBlockType[ClientId] = BlockType;    
+        
+    // 设置全局冷却时间，防止立即放置  
+    m_aPlayerSelectionExitTick[ClientId] = Server()->Tick();  
+        
+    // 退出选择模式    
+    ExitSelectionMode(ClientId);    
+        
+    dbg_msg("builder", "Player %d selected block type %d with global cooldown", ClientId, BlockType);    
+}
+
+const char* CGameControllerBuilder::GetBlockTypeName(int BlockType)  
+{  
+    const BlockTypeConfig* config = CBuilderBlock::GetBlockTypeConfig(BlockType);  
+    if(config)  
+        return config->name;  
+    return "UNKNOWN";  
+} 
+  
+const char* CGameControllerBuilder::GetBlockTypeDescription(int BlockType)  
+{  
+    const BlockTypeConfig* config = CBuilderBlock::GetBlockTypeConfig(BlockType);  
+    if(config)  
+        return config->description;  
+    return "未知方块类型";  
+}
+
+void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)  
+{  
+    CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];  
+    if(!pPlayer || !pPlayer->GetCharacter())  
+        return;  
+  
+    // 检查是否到了发送广播的时间（每秒一次）  
+    if(Server()->Tick() - m_aPlayerBroadcastTick[ClientId] >= Server()->TickSpeed())  
+    {  
+        m_aPlayerBroadcastTick[ClientId] = Server()->Tick();
+        if(IsInSelectionMode(ClientId))  
+        {  
+            // 检查鼠标是否悬停在方块选择器上  
+            if(IsPlayerHoveringBlockSelector(ClientId))  
+            {  
+                int hoveredBlockType = GetHoveredBlockType(ClientId);  
+                if(hoveredBlockType >= 0)  
+                {  
+                    const char *pBlockName = GetBlockTypeName(hoveredBlockType);  
+                    const char *pBlockDesc = GetBlockTypeDescription(hoveredBlockType);  
+                    char aBuf[256];  
+                    str_format(aBuf, sizeof(aBuf), "%s:%s", pBlockName, pBlockDesc);  
+                    GameServer()->SendBroadcast(aBuf, ClientId);  
+                }  
+            }
+  
+            else  
+            {  
+                // 显示选择提示  
+                GameServer()->SendBroadcast("使用准心左键选择目标方块", ClientId);  
+            }  
+        }   
+          
+        // 根据玩家当前模式发送相应的广播消息  
+        else if(IsInDemolishMode(ClientId))  
+        {  
+            GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n拆除模式:准心选中方块,左键开火拆除", ClientId);  
+        }  
+        else if(IsInBuildMode(ClientId))  
+        {  
+            // 使用动态方块名称  
+            const char *pBlockName = GetBlockTypeName(m_aPlayerSelectedBlockType[ClientId]);  
+            char aBuf[256];  
+            str_format(aBuf, sizeof(aBuf), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n放置模式:当前方块为%s,按下F3切换方块", pBlockName);  
+            GameServer()->SendBroadcast(aBuf, ClientId);  
+        }  
+
+    }  
+}
+
+int CGameControllerBuilder::GetHoveredBlockType(int ClientId)
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return -1;
+
+	// 遍历玩家的预览实体，查找悬停的方块选择器
+	for(CPreviewableEntity *pEntity : m_vpPlayerPreviewEntities[ClientId])
+	{
+		// 添加安全检查
+		if(pEntity && !pEntity->IsMarkedForDestroy())
+		{
+			CBlockSelector *pSelector = dynamic_cast<CBlockSelector *>(pEntity);
+			if(pSelector && pSelector->IsHovered())
+			{
+				return pSelector->GetBlockType();
+			}
+		}
+	}
+	return -1;
+}
+
+bool CGameControllerBuilder::IsPlayerHoveringBlockSelector(int ClientId)
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return false;
+
+	// 遍历玩家的预览实体，查找方块选择器
+	for(CPreviewableEntity *pEntity : m_vpPlayerPreviewEntities[ClientId])
+	{
+		// 添加安全检查
+		if(pEntity && !pEntity->IsMarkedForDestroy())
+		{
+			CBlockSelector *pSelector = dynamic_cast<CBlockSelector *>(pEntity);
+			if(pSelector && pSelector->IsHovered())
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+void CGameControllerBuilder::SendImmediateBroadcast(int ClientId)  
+{  
+    // 强制触发广播更新  
+    int originalTick = m_aPlayerBroadcastTick[ClientId];  
+    m_aPlayerBroadcastTick[ClientId] = 0;  
+    HandlePlayerBroadcast(ClientId);  
+    m_aPlayerBroadcastTick[ClientId] = Server()->Tick();  
+}
+
+void CGameControllerBuilder::UpdateBlockGroupsIncremental()
+{
+	if(m_DirtyBlocks.empty())  
+		return;  
+  
+	// 首先清理所有无效的脏方块  
+	auto it = m_DirtyBlocks.begin();
+	while(it != m_DirtyBlocks.end())
+	{
+		CBuilderBlock *pDirtyBlock = *it;
+		if(!IsBlockValid(pDirtyBlock) || pDirtyBlock->IsMarkedForDestroy())
+		{
+			it = m_DirtyBlocks.erase(it);
+		}
+		else
+		{
+			++it;
+		}
+	}  
+	  
+	// 如果清理后没有有效的脏方块，直接返回  
+	if(m_DirtyBlocks.empty())  
+		return;  
+
+	// 收集所有受影响的组
+    for(CBuilderBlock *pDirtyBlock : m_DirtyBlocks)
+    {
+        // 验证脏方块是否仍然有效（O(1)网格查找）
+        if(!IsBlockValid(pDirtyBlock) || pDirtyBlock->IsMarkedForDestroy())
+            continue;  
+    
+        // 找到这个方块原来所属的组  
+        auto it = m_CachedBlockGroups.find(pDirtyBlock);  
+        if(it != m_CachedBlockGroups.end())  
+        {  
+            // 创建临时副本避免迭代器失效  
+            std::set<CBuilderBlock *> GroupCopy = it->second;  
+            for(CBuilderBlock *pGroupMember : GroupCopy)  
+            {  
+                InvalidateBlockGroup(pGroupMember);  
+            }  
+        }  
+    
+        // 现在安全地检查邻居方块的组  
+        std::vector<CBuilderBlock *> Neighbors = pDirtyBlock->FindAdjacentBlocks();
+		for(CBuilderBlock *pNeighbor : Neighbors)
+		{
+			auto neighborIt = m_CachedBlockGroups.find(pNeighbor);
+			if(neighborIt != m_CachedBlockGroups.end())
+			{
+				// 创建临时副本避免访问已销毁的对象
+				std::set<CBuilderBlock *> NeighborGroupCopy = neighborIt->second;
+				for(CBuilderBlock *pGroupMember : NeighborGroupCopy)
+				{
+					if(IsBlockValid(pGroupMember) && !pGroupMember->IsMarkedForDestroy())
+					{
+						InvalidateBlockGroup(pGroupMember);
+					}
+				}
+			}
+		}
+	}  
+  
+    // 重新计算所有受影响的方块（分帧处理，每tick最多处理MAX_DIRTY_BLOCKS_PER_TICK个）
+    std::set<CBuilderBlock*> ProcessedBlocks;
+    int ProcessedCount = 0;
+
+    for(auto dit = m_DirtyBlocks.begin(); dit != m_DirtyBlocks.end();)
+    {
+        if(ProcessedCount >= MAX_DIRTY_BLOCKS_PER_TICK)
+            break;
+
+        CBuilderBlock* pDirtyBlock = *dit;
+
+        if(ProcessedBlocks.count(pDirtyBlock))
+        {
+            dit = m_DirtyBlocks.erase(dit);
+            continue;
+        }
+
+        // 验证方块仍然存在（O(1)网格查找）
+        if(!IsBlockValid(pDirtyBlock) || !pDirtyBlock->IsPlaced() || pDirtyBlock->IsMarkedForDestroy())
+        {
+            dit = m_DirtyBlocks.erase(dit);
+            continue;
+        }
+
+        // 找到新的连接组
+        std::set<CBuilderBlock*> NewGroup = FindConnectedGroup(pDirtyBlock);
+
+        // 更新缓存
+        for(CBuilderBlock* pMember : NewGroup)
+        {
+            m_CachedBlockGroups[pMember] = NewGroup;
+            ProcessedBlocks.insert(pMember);
+        }
+
+        // 应用渲染状态
+        ApplyGroupRenderState(NewGroup);
+
+        dit = m_DirtyBlocks.erase(dit);
+        ProcessedCount++;
+    }
+
+    // 从剩余脏方块中移除已处理的
+    for(CBuilderBlock* pProcessed : ProcessedBlocks)
+        m_DirtyBlocks.erase(pProcessed);
+
+    // 只在全部处理完后才重置dirty标志
+    if(!m_DirtyBlocks.empty())
+        m_bBlockGroupsDirty = true;
+}
+
+void CGameControllerBuilder::MarkBlockGroupDirty(CBuilderBlock* pBlock)  
+{  
+    if(pBlock && pBlock->IsPlaced() && !pBlock->IsMarkedForDestroy())  
+    {  
+        m_DirtyBlocks.insert(pBlock);  
+    }  
+}
+
+void CGameControllerBuilder::InvalidateBlockGroup(CBuilderBlock *pBlock)
+{
+	auto it = m_CachedBlockGroups.find(pBlock);
+	if(it != m_CachedBlockGroups.end())
+	{
+		// 创建一个临时副本来避免迭代器失效
+		std::set<CBuilderBlock *> GroupCopy = it->second;
+
+		// 清理该方块的组缓存
+		for(CBuilderBlock *pMember : GroupCopy)
+		{
+			if(IsBlockValid(pMember) && !pMember->IsMarkedForDestroy())
+			{
+				m_CachedBlockGroups.erase(pMember);
+			}
+		}
+	}
+}
+
+std::set<CBuilderBlock*> CGameControllerBuilder::FindConnectedGroup(CBuilderBlock* pStartBlock)  
+{  
+    std::set<CBuilderBlock*> Group;  
+    std::queue<CBuilderBlock*> SearchQueue;  
+      
+    SearchQueue.push(pStartBlock);  
+    Group.insert(pStartBlock);  
+      
+    while(!SearchQueue.empty())  
+    {  
+        CBuilderBlock* pCurrent = SearchQueue.front();  
+        SearchQueue.pop();  
+          
+        std::vector<CBuilderBlock*> Neighbors = pCurrent->FindAdjacentBlocks();  
+        for(CBuilderBlock* pNeighbor : Neighbors)  
+        {  
+            if(Group.find(pNeighbor) == Group.end() &&   
+               pNeighbor->IsPlaced() &&   
+               !pNeighbor->IsMarkedForDestroy())  
+            {  
+                Group.insert(pNeighbor);  
+                SearchQueue.push(pNeighbor);  
+            }  
+        }  
+    }  
+      
+    return Group;  
+}
+
+void CGameControllerBuilder::ApplyGroupRenderState(const std::set<CBuilderBlock*>& Group)  
+{  
+    if(Group.size() == 1)  
+    {  
+        CBuilderBlock* pBlock = *Group.begin();  
+        m_BlockRenderStates[pBlock] = CBuilderBlock::RENDER_INDIVIDUAL;  
+        pBlock->SetStateIndividual();  
+    }  
+    else  
+    {  
+        // 转换为vector以使用现有的FindGroupLeader函数  
+        std::vector<CBuilderBlock*> GroupVector(Group.begin(), Group.end());  
+          
+        std::vector<std::pair<vec2, vec2>> MergedOuterEdges;  
+        FindAndMergeOuterEdges(GroupVector, MergedOuterEdges);  
+          
+        CBuilderBlock* pLeader = FindGroupLeader(GroupVector);  
+        if(pLeader && !MergedOuterEdges.empty())  
+        {  
+            m_BlockOutlines[pLeader] = MergedOuterEdges;  
+            m_BlockRenderStates[pLeader] = CBuilderBlock::RENDER_AS_LEADER;  
+            pLeader->SetStateAsLeader(MergedOuterEdges);  
+              
+            for(CBuilderBlock* pMember : Group)  
+            {  
+                if(pMember != pLeader)  
+                {  
+                    m_BlockRenderStates[pMember] = CBuilderBlock::RENDER_AS_MEMBER;  
+                    pMember->SetStateAsMember();  
+                }  
+            }  
+        }  
+    }  
+}
+
+void CGameControllerBuilder::Snap(int SnappingClient)  
+{  
+    // 复制父类的基本游戏信息创建逻辑  
+    CNetObj_GameInfo *pGameInfoObj = Server()->SnapNewItem<CNetObj_GameInfo>(0);  
+    if(pGameInfoObj)  
+    {  
+        pGameInfoObj->m_GameFlags = GameFlags_ClampToSix(m_GameFlags);  
+        pGameInfoObj->m_GameStateFlags = 0;  
+        if(m_GameOverTick != -1)  
+            pGameInfoObj->m_GameStateFlags |= GAMESTATEFLAG_GAMEOVER;  
+        if(m_SuddenDeath)  
+            pGameInfoObj->m_GameStateFlags |= GAMESTATEFLAG_SUDDENDEATH;  
+        if(GameServer()->m_World.m_Paused)  
+            pGameInfoObj->m_GameStateFlags |= GAMESTATEFLAG_PAUSED;  
+        pGameInfoObj->m_RoundStartTick = m_RoundStartTick;  
+        pGameInfoObj->m_WarmupTimer = m_Warmup;  
+        pGameInfoObj->m_RoundNum = 0;  
+        pGameInfoObj->m_RoundCurrent = m_RoundCount + 1;  
+    }  
+  
+    // 创建自定义的GameInfoEx，移除ALLOW_ZOOM标志  
+    CNetObj_GameInfoEx *pGameInfoEx = Server()->SnapNewItem<CNetObj_GameInfoEx>(0);  
+    if(pGameInfoEx)  
+    {  
+        pGameInfoEx->m_Flags =  
+            GAMEINFOFLAG_TIMESCORE |  
+            GAMEINFOFLAG_GAMETYPE_RACE |  
+            GAMEINFOFLAG_GAMETYPE_DDRACE |  
+            GAMEINFOFLAG_GAMETYPE_DDNET |  
+            GAMEINFOFLAG_UNLIMITED_AMMO |  
+            GAMEINFOFLAG_RACE_RECORD_MESSAGE |  
+            GAMEINFOFLAG_ALLOW_EYE_WHEEL |  
+            GAMEINFOFLAG_ALLOW_HOOK_COLL |  
+            // 注意：这里移除了 GAMEINFOFLAG_ALLOW_ZOOM  
+            GAMEINFOFLAG_BUG_DDRACE_GHOST |  
+            GAMEINFOFLAG_BUG_DDRACE_INPUT |  
+            GAMEINFOFLAG_PREDICT_DDRACE |  
+            GAMEINFOFLAG_PREDICT_DDRACE_TILES |  
+            GAMEINFOFLAG_ENTITIES_DDNET |  
+            GAMEINFOFLAG_ENTITIES_DDRACE |  
+            GAMEINFOFLAG_ENTITIES_RACE |  
+            GAMEINFOFLAG_RACE;  
+              
+        pGameInfoEx->m_Flags2 = GAMEINFOFLAG2_HUD_DDRACE | GAMEINFOFLAG2_DDRACE_TEAM;  
+        if(g_Config.m_SvNoWeakHook)  
+            pGameInfoEx->m_Flags2 |= GAMEINFOFLAG2_NO_WEAK_HOOK;  
+        pGameInfoEx->m_Version = GAMEINFO_CURVERSION;  
+    }  
+  
+    // 调用其他必要的快照函数  
+    GameServer()->SnapSwitchers(SnappingClient);  
+}
+
+void CGameControllerBuilder::CreateDoorForBlock(CBuilderBlock* pBlock)  
+{  
+    if(!pBlock || !pBlock->HasCollision())  
+        return;  
+          
+    // 检查是否已经存在门实体  
+    if(m_BlockDoorMap.find(pBlock) != m_BlockDoorMap.end())  
+        return;  
+          
+    // 创建门实体  
+    CDoor* pDoor = new CDoor(&GameServer()->m_World, pBlock->GetPos(), 0.0f, 2, 0);  
+      
+    // 建立双向关联  
+    m_BlockDoorMap[pBlock] = pDoor;  
+    pDoor->m_pOwner = pBlock;  
+      
+    dbg_msg("builder", "Created door entity for block at %f,%f", pBlock->GetPos().x, pBlock->GetPos().y);  
+}  
+  
+void CGameControllerBuilder::RemoveDoorForBlock(CBuilderBlock* pBlock)  
+{  
+    if(!pBlock)  
+        return;  
+          
+    auto it = m_BlockDoorMap.find(pBlock);  
+    if(it != m_BlockDoorMap.end())  
+    {  
+        CDoor* pDoor = it->second;  
+        if(pDoor)  
+        {  
+            // 清理门实体设置的碰撞数据  
+            for(int i = 0; i < pDoor->m_Length - 1; i++)  
+            {  
+                vec2 CurrentPos = pBlock->GetPos() + pDoor->m_Direction * i;  
+                GameServer()->Collision()->SetDoorCollisionAt(CurrentPos.x, CurrentPos.y, TILE_AIR, 0, 0);  
+            }  
+              
+            // 清空拥有者引用  
+            pDoor->m_pOwner = nullptr;  
+            // 标记为销毁  
+            pDoor->Reset();  
+              
+            dbg_msg("builder", "Removed door entity and collision for block at %f,%f", pBlock->GetPos().x, pBlock->GetPos().y);  
+        }  
+          
+        // 从映射中移除  
+        m_BlockDoorMap.erase(it);  
+    }  
+}
+  
+CDoor* CGameControllerBuilder::GetDoorForBlock(CBuilderBlock* pBlock)  
+{  
+    if(!pBlock)  
+        return nullptr;  
+          
+    auto it = m_BlockDoorMap.find(pBlock);  
+    return (it != m_BlockDoorMap.end()) ? it->second : nullptr;  
+}  
+  
+void CGameControllerBuilder::CleanupOrphanedDoors()  
+{  
+    // 遍历所有门实体，查找孤立的门  
+    for(CDoor *pDoor = (CDoor *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_LASER);   
+        pDoor; pDoor = (CDoor *)pDoor->TypeNext())  
+    {  
+        if(!pDoor->m_pOwner)  
+        {  
+            pDoor->Reset();  
+            dbg_msg("builder", "Cleaned up orphaned door entity");  
+        }  
+    }
+}
+
+// === 网格空间索引方法 (Phase 1) ===
+
+void CGameControllerBuilder::RegisterBlock(CBuilderBlock* pBlock)
+{
+	if(!pBlock) return;
+	uint64_t Key = PosToGridKey(pBlock->GetPos());
+	m_BlockGrid[Key] = pBlock;
+}
+
+void CGameControllerBuilder::UnregisterBlock(CBuilderBlock* pBlock)
+{
+	if(!pBlock) return;
+	uint64_t Key = PosToGridKey(pBlock->GetPos());
+	auto it = m_BlockGrid.find(Key);
+	if(it != m_BlockGrid.end() && it->second == pBlock)
+		m_BlockGrid.erase(it);
+}
+
+CBuilderBlock* CGameControllerBuilder::GetBlockAtGrid(int gx, int gy)
+{
+	auto it = m_BlockGrid.find(GridKey(gx, gy));
+	if(it != m_BlockGrid.end())
+		return it->second;
+	return nullptr;
+}
+
+CBuilderBlock* CGameControllerBuilder::GetBlockAtPos(vec2 Pos)
+{
+	return GetBlockAtGrid((int)Pos.x / 32, (int)Pos.y / 32);
+}
+
+bool CGameControllerBuilder::IsBlockValid(CBuilderBlock* pBlock)
+{
+	if(!pBlock) return false;
+	uint64_t Key = PosToGridKey(pBlock->GetPos());
+	auto it = m_BlockGrid.find(Key);
+	return it != m_BlockGrid.end() && it->second == pBlock;
+}

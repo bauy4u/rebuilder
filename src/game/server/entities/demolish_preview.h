@@ -1,0 +1,28 @@
+#ifndef GAME_SERVER_ENTITIES_DEMOLISH_PREVIEW_H  
+#define GAME_SERVER_ENTITIES_DEMOLISH_PREVIEW_H  
+  
+#include "previewable_entity.h"  
+  
+class CDemolishPreview : public CPreviewableEntity  
+{  
+private:  
+    class CBuilderBlock* m_pTargetBlock; // 当前瞄准的方块  
+    void DrawDiagonalLasers(int SnappingClient); 
+  
+public:  
+    CDemolishPreview(CGameWorld *pGameWorld, vec2 Pos, int OwnerId);  
+    ~CDemolishPreview();  
+  
+    // 重写基类方法  
+
+    bool CanPlaceAt(vec2 Pos) override;  
+    void OnPreviewUpdate(vec2 MousePos) override;  
+    void OnPlaced() override; // 执行拆除操作  
+    void Snap(int SnappingClient) override;
+      
+    // 拆除相关方法  
+    CBuilderBlock* FindBlockAtPosition(vec2 Pos);  
+    vec2 SnapToGrid(vec2 Position) const;  
+};  
+  
+#endif
