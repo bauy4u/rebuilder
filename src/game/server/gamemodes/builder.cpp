@@ -27,8 +27,9 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) 
     m_GameFlags = protocol7::GAMEFLAG_RACE; 
     m_bBlockGroupsDirty = true;
     m_DirtyBlocks.clear();
-    m_CachedBlockGroups.clear();
-    m_DirtyGroups.clear();
+    m_NextGroupId = 0;
+    m_GroupData.clear();
+    m_BlockGroupId.clear();
     m_BlockDoorMap.clear();
     m_OrphanedDoors.clear();
     m_BlockGrid.clear();
@@ -374,11 +375,11 @@ void CGameControllerBuilder::OnBuilderBlockPlaced(int ClientId, vec2 Pos)
     {  
         MarkBlockGroupDirty(pNewBlock);  
           
-        // 同时标记所有邻居方块为脏方块  
-        std::vector<CBuilderBlock*> Neighbors = pNewBlock->FindAdjacentBlocks();  
-        for(CBuilderBlock* pNeighbor : Neighbors)  
-        {  
-            MarkBlockGroupDirty(pNeighbor);  
+        // 同时标记所有邻居方块为脏方块
+        AdjacentResult Adj = pNewBlock->FindAdjacentBlocksFast();
+        for(int i = 0; i < Adj.Count; i++)
+        {
+            MarkBlockGroupDirty(Adj.Blocks[i]);
         }  
           
         m_bBlockGroupsDirty = true;  
@@ -422,9 +423,11 @@ CBuilderBlock* CGameControllerBuilder::FindGroupLeader(const std::vector<CBuilde
 // +++ ADD: 实现全新的、核心的合并组更新逻辑 +++
 void CGameControllerBuilder::UpdateBlockGroups()    
 {    
-    // 清理所有轮廓数据  
-    m_BlockOutlines.clear();  
-    m_BlockRenderStates.clear();  
+    // 清理所有轮廓数据
+    m_BlockOutlines.clear();
+    m_BlockRenderStates.clear();
+    m_GroupData.clear();
+    m_BlockGroupId.clear();  
       
     // 1. 收集所有已放置且未标记销毁的方块实体    
     std::vector<CBuilderBlock*> AllBlocks;    
@@ -465,20 +468,28 @@ void CGameControllerBuilder::UpdateBlockGroups()
             SearchQueue.pop();    
             CurrentGroup.push_back(pCurrent);    
   
-            // 查找当前方块的所有邻居    
-            std::vector<CBuilderBlock*> Neighbors = pCurrent->FindAdjacentBlocks();    
-            for(CBuilderBlock* pNeighbor : Neighbors)    
-            {    
-                // 如果邻居还没有被访问过，就将它加入队列和已访问集合    
-                if(VisitedBlocks.find(pNeighbor) == VisitedBlocks.end())    
-                {    
-                    VisitedBlocks.insert(pNeighbor);    
-                    SearchQueue.push(pNeighbor);    
-                }    
+            // 查找当前方块的所有邻居
+            AdjacentResult Adj = pCurrent->FindAdjacentBlocksFast();
+            for(int i = 0; i < Adj.Count; i++)
+            {
+                CBuilderBlock* pNeighbor = Adj.Blocks[i];
+                // 如果邻居还没有被访问过，就将它加入队列和已访问集合
+                if(VisitedBlocks.find(pNeighbor) == VisitedBlocks.end())
+                {
+                    VisitedBlocks.insert(pNeighbor);
+                    SearchQueue.push(pNeighbor);
+                }
             }    
         }    
   
-        // 5. BFS结束，`CurrentGroup` 现在包含了一个完整的连接组件。现在来处理这个组。    
+        // 5. BFS结束，`CurrentGroup` 现在包含了一个完整的连接组件。
+        // 分配GroupId并缓存
+        int gid = m_NextGroupId++;
+        std::set<CBuilderBlock*> GroupSet(CurrentGroup.begin(), CurrentGroup.end());
+        m_GroupData[gid] = GroupSet;
+        for(CBuilderBlock* pMember : CurrentGroup)
+            m_BlockGroupId[pMember] = gid;
+
         if(CurrentGroup.size() == 1)    
         {    
             // 情况A：这个组只有一个方块，它是孤立的。    
@@ -502,21 +513,11 @@ void CGameControllerBuilder::UpdateBlockGroups()
   
             // 从组中选举一个"组长"，它将负责绘制整个轮廓。    
             CBuilderBlock* pLeader = FindGroupLeader(CurrentGroup);    
-            if(pLeader && pLeader->IsPlaced() && !pLeader->IsMarkedForDestroy())    
-            {    
-                // 再次验证组长对象的有效性  
-                bool isLeaderValid = false;  
-                for(CBuilderBlock *pBlock = (CBuilderBlock *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);  
-                    pBlock; pBlock = (CBuilderBlock *)pBlock->TypeNext())  
-                {  
-                    if(pBlock == pLeader && pBlock->IsPlaced() && !pBlock->IsMarkedForDestroy())  
-                    {  
-                        isLeaderValid = true;  
-                        break;  
-                    }  
-                }  
-                  
-                if(isLeaderValid && !MergedOuterEdges.empty())  
+            if(pLeader && pLeader->IsPlaced() && !pLeader->IsMarkedForDestroy())
+            {
+                bool isLeaderValid = IsBlockValid(pLeader);
+
+                if(isLeaderValid && !MergedOuterEdges.empty())
                 {  
                     // 将轮廓数据存储在控制器中，而不是方块对象中  
                     m_BlockOutlines[pLeader] = MergedOuterEdges;  
@@ -539,29 +540,13 @@ void CGameControllerBuilder::UpdateBlockGroups()
             // 将组里所有其他的方块都设置为"成员"状态，这样它们就不会自己渲染了。    
             for(CBuilderBlock* pMember : CurrentGroup)    
             {    
-                if(pMember != pLeader && pMember && !pMember->IsMarkedForDestroy())    
-                {    
-                    // 三重检查：确保对象仍然有效且已放置  
-                    if(pMember->IsPlaced() && !pMember->IsMarkedForDestroy())  
-                    {  
-                        // 验证对象仍然存在于游戏世界中  
-                        bool isMemberValid = false;  
-                        for(CBuilderBlock *pBlock = (CBuilderBlock *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);  
-                            pBlock; pBlock = (CBuilderBlock *)pBlock->TypeNext())  
-                        {  
-                            if(pBlock == pMember && pBlock->IsPlaced() && !pMember->IsMarkedForDestroy())  
-                            {  
-                                isMemberValid = true;  
-                                break;  
-                            }  
-                        }  
-                          
-                        if(isMemberValid)  
-                        {  
-                            m_BlockRenderStates[pMember] = CBuilderBlock::RENDER_AS_MEMBER;  
-                            pMember->SetStateAsMember();  
-                        }  
-                    }  
+                if(pMember != pLeader && pMember && !pMember->IsMarkedForDestroy())
+                {
+                    if(pMember->IsPlaced() && IsBlockValid(pMember))
+                    {
+                        m_BlockRenderStates[pMember] = CBuilderBlock::RENDER_AS_MEMBER;
+                        pMember->SetStateAsMember();
+                    }
                 }    
             }    
         }    
@@ -1075,9 +1060,10 @@ void CGameControllerBuilder::SendImmediateBroadcast(int ClientId)
 
 void CGameControllerBuilder::UpdateBlockGroupsIncremental()
 {
-	if(m_DirtyBlocks.empty())  
-		return;  
-  
+	if(m_DirtyBlocks.empty())
+		return;
+
+
 	// 首先清理所有无效的脏方块  
 	auto it = m_DirtyBlocks.begin();
 	while(it != m_DirtyBlocks.end())
@@ -1097,43 +1083,33 @@ void CGameControllerBuilder::UpdateBlockGroupsIncremental()
 	if(m_DirtyBlocks.empty())  
 		return;  
 
-	// 收集所有受影响的组
+	// 收集所有受影响的组并失效
+    std::set<int> InvalidatedGroups;
     for(CBuilderBlock *pDirtyBlock : m_DirtyBlocks)
     {
-        // 验证脏方块是否仍然有效（O(1)网格查找）
         if(!IsBlockValid(pDirtyBlock) || pDirtyBlock->IsMarkedForDestroy())
-            continue;  
-    
-        // 找到这个方块原来所属的组  
-        auto it = m_CachedBlockGroups.find(pDirtyBlock);  
-        if(it != m_CachedBlockGroups.end())  
-        {  
-            // 创建临时副本避免迭代器失效  
-            std::set<CBuilderBlock *> GroupCopy = it->second;  
-            for(CBuilderBlock *pGroupMember : GroupCopy)  
-            {  
-                InvalidateBlockGroup(pGroupMember);  
-            }  
-        }  
-    
-        // 现在安全地检查邻居方块的组  
-        std::vector<CBuilderBlock *> Neighbors = pDirtyBlock->FindAdjacentBlocks();
-		for(CBuilderBlock *pNeighbor : Neighbors)
-		{
-			auto neighborIt = m_CachedBlockGroups.find(pNeighbor);
-			if(neighborIt != m_CachedBlockGroups.end())
-			{
-				// 创建临时副本避免访问已销毁的对象
-				std::set<CBuilderBlock *> NeighborGroupCopy = neighborIt->second;
-				for(CBuilderBlock *pGroupMember : NeighborGroupCopy)
-				{
-					if(IsBlockValid(pGroupMember) && !pGroupMember->IsMarkedForDestroy())
-					{
-						InvalidateBlockGroup(pGroupMember);
-					}
-				}
-			}
-		}
+            continue;
+
+        // 失效自身所在的组
+        auto it2 = m_BlockGroupId.find(pDirtyBlock);
+        if(it2 != m_BlockGroupId.end() && InvalidatedGroups.find(it2->second) == InvalidatedGroups.end())
+        {
+            InvalidatedGroups.insert(it2->second);
+            InvalidateBlockGroup(pDirtyBlock);
+        }
+
+        // 失效邻居所在的组
+        AdjacentResult Adj = pDirtyBlock->FindAdjacentBlocksFast();
+        for(int i = 0; i < Adj.Count; i++)
+        {
+            CBuilderBlock *pNeighbor = Adj.Blocks[i];
+            auto nit = m_BlockGroupId.find(pNeighbor);
+            if(nit != m_BlockGroupId.end() && InvalidatedGroups.find(nit->second) == InvalidatedGroups.end())
+            {
+                InvalidatedGroups.insert(nit->second);
+                InvalidateBlockGroup(pNeighbor);
+            }
+        }
 	}  
   
     // 重新计算所有受影响的方块（分帧处理，每tick最多处理MAX_DIRTY_BLOCKS_PER_TICK个）
@@ -1163,10 +1139,12 @@ void CGameControllerBuilder::UpdateBlockGroupsIncremental()
         // 找到新的连接组
         std::set<CBuilderBlock*> NewGroup = FindConnectedGroup(pDirtyBlock);
 
-        // 更新缓存
+        // 更新GroupId缓存
+        int gid = m_NextGroupId++;
+        m_GroupData[gid] = NewGroup;
         for(CBuilderBlock* pMember : NewGroup)
         {
-            m_CachedBlockGroups[pMember] = NewGroup;
+            m_BlockGroupId[pMember] = gid;
             ProcessedBlocks.insert(pMember);
         }
 
@@ -1196,20 +1174,16 @@ void CGameControllerBuilder::MarkBlockGroupDirty(CBuilderBlock* pBlock)
 
 void CGameControllerBuilder::InvalidateBlockGroup(CBuilderBlock *pBlock)
 {
-	auto it = m_CachedBlockGroups.find(pBlock);
-	if(it != m_CachedBlockGroups.end())
+	auto it = m_BlockGroupId.find(pBlock);
+	if(it == m_BlockGroupId.end())
+		return;
+	int gid = it->second;
+	auto git = m_GroupData.find(gid);
+	if(git != m_GroupData.end())
 	{
-		// 创建一个临时副本来避免迭代器失效
-		std::set<CBuilderBlock *> GroupCopy = it->second;
-
-		// 清理该方块的组缓存
-		for(CBuilderBlock *pMember : GroupCopy)
-		{
-			if(IsBlockValid(pMember) && !pMember->IsMarkedForDestroy())
-			{
-				m_CachedBlockGroups.erase(pMember);
-			}
-		}
+		for(auto *p : git->second)
+			m_BlockGroupId.erase(p);
+		m_GroupData.erase(git);
 	}
 }
 
@@ -1226,16 +1200,17 @@ std::set<CBuilderBlock*> CGameControllerBuilder::FindConnectedGroup(CBuilderBloc
         CBuilderBlock* pCurrent = SearchQueue.front();  
         SearchQueue.pop();  
           
-        std::vector<CBuilderBlock*> Neighbors = pCurrent->FindAdjacentBlocks();  
-        for(CBuilderBlock* pNeighbor : Neighbors)  
-        {  
-            if(Group.find(pNeighbor) == Group.end() &&   
-               pNeighbor->IsPlaced() &&   
-               !pNeighbor->IsMarkedForDestroy())  
-            {  
-                Group.insert(pNeighbor);  
-                SearchQueue.push(pNeighbor);  
-            }  
+        AdjacentResult Adj = pCurrent->FindAdjacentBlocksFast();
+        for(int i = 0; i < Adj.Count; i++)
+        {
+            CBuilderBlock* pNeighbor = Adj.Blocks[i];
+            if(Group.find(pNeighbor) == Group.end() &&
+               pNeighbor->IsPlaced() &&
+               !pNeighbor->IsMarkedForDestroy())
+            {
+                Group.insert(pNeighbor);
+                SearchQueue.push(pNeighbor);
+            }
         }  
     }  
       
@@ -1275,6 +1250,7 @@ void CGameControllerBuilder::ApplyGroupRenderState(const std::set<CBuilderBlock*
             }  
         }  
     }  
+
 }
 
 void CGameControllerBuilder::Snap(int SnappingClient)  

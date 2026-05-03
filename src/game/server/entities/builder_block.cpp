@@ -253,7 +253,9 @@ void CBuilderBlock::DrawPlacedBlockLasers(int SnappingClient)
   
     for(int i = 0; i < 4; i++)  
     {  
-        int NextIndex = (i + 1) % 4;  
+        int NextIndex = (i + 1) % 4;
+        if(NetworkClippedLine(SnappingClient, Corners[i], Corners[NextIndex]))
+            continue;
         GameServer()->SnapLaserObject(  
             CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),  
             m_LaserIds[i],  
@@ -293,6 +295,34 @@ std::vector<CBuilderBlock*> CBuilderBlock::FindAdjacentBlocks()
     }
 
     return AdjacentBlocks;
+}
+
+AdjacentResult CBuilderBlock::FindAdjacentBlocksFast()
+{
+    AdjacentResult Result;
+    Result.Count = 0;
+
+    if(!GameWorld() || IsMarkedForDestroy())
+        return Result;
+
+    CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
+    if(!pController)
+        return Result;
+
+    int gx = ConvertToGridX(m_Pos.x);
+    int gy = ConvertToGridY(m_Pos.y);
+    int selfBlockType = GetBlockType();
+
+    static const int dx[] = {0, 1, 0, -1};
+    static const int dy[] = {-1, 0, 1, 0};
+    for(int i = 0; i < 4; i++)
+    {
+        CBuilderBlock* pBlock = pController->GetBlockAtGrid(gx + dx[i], gy + dy[i]);
+        if(pBlock && pBlock->IsPlaced() && pBlock->GetBlockType() == selfBlockType)
+            Result.Blocks[Result.Count++] = pBlock;
+    }
+
+    return Result;
 }
 
 
@@ -369,6 +399,8 @@ void CBuilderBlock::DrawCustomOutline(int SnappingClient)
     {    
         const auto& edge = edges[i];  
           
+        if(NetworkClippedLine(SnappingClient, edge.first, edge.second))
+            continue;
         GameServer()->SnapLaserObject(    
             CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),    
             m_LaserIds[i],    

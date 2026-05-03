@@ -49,18 +49,19 @@ private:
 
     bool m_bBlockGroupsDirty; 
 
-    // 轮廓数据统一管理  
-    std::map<CBuilderBlock*, std::vector<std::pair<vec2, vec2>>> m_BlockOutlines;  
-    std::map<CBuilderBlock*, int> m_BlockRenderStates; // 使用int而不是ERenderState避免循环依赖  
+    // 轮廓数据统一管理
+    std::unordered_map<CBuilderBlock*, std::vector<std::pair<vec2, vec2>>> m_BlockOutlines;
+    std::unordered_map<CBuilderBlock*, int> m_BlockRenderStates;
 
-    // 增量更新系统相关成员  
-    std::set<CBuilderBlock*> m_DirtyBlocks; // 记录需要更新的方块  
-    std::map<CBuilderBlock*, std::set<CBuilderBlock*>> m_CachedBlockGroups; // 缓存每个方块所属的组  
-    std::set<std::set<CBuilderBlock*>*> m_DirtyGroups; // 记录需要重新计算的组
+    // 增量更新系统 - GroupId方案
+    std::set<CBuilderBlock*> m_DirtyBlocks;
+    int m_NextGroupId = 0;
+    std::unordered_map<int, std::set<CBuilderBlock*>> m_GroupData; // GroupId -> 组成员
+    std::unordered_map<CBuilderBlock*, int> m_BlockGroupId;        // 方块 -> GroupId
 
-    // 新增：门实体管理
-    std::map<CBuilderBlock*, CDoor*> m_BlockDoorMap; // 方块到门实体的映射
-    std::vector<CDoor*> m_OrphanedDoors; // 孤立的门实体列表
+    // 门实体管理
+    std::unordered_map<CBuilderBlock*, CDoor*> m_BlockDoorMap;
+    std::vector<CDoor*> m_OrphanedDoors;
 
     // 网格空间索引 (Phase 1)
     std::unordered_map<uint64_t, CBuilderBlock*> m_BlockGrid;
@@ -69,7 +70,7 @@ private:
     static uint64_t PosToGridKey(vec2 Pos) { return GridKey((int)Pos.x / 32, (int)Pos.y / 32); }
 
     // 分帧处理常量 (Phase 6)
-    static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 8;
+    static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 32;
 
 
 
@@ -104,7 +105,7 @@ public:
     void OnBuilderBlockDemolished(int ClientId, vec2 Pos);
     void SetBlockGroupsDirty() { m_bBlockGroupsDirty = true; } 
 
-    const std::map<CBuilderBlock*, std::vector<std::pair<vec2, vec2>>>& GetBlockOutlines() const { return m_BlockOutlines; }  
+    const std::unordered_map<CBuilderBlock*, std::vector<std::pair<vec2, vec2>>>& GetBlockOutlines() const { return m_BlockOutlines; }  
     void ClearBlockOutline(CBuilderBlock* pBlock);
 
     void HandleF3Input(int ClientId);  
@@ -131,7 +132,6 @@ public:
     void InvalidateBlockGroup(CBuilderBlock* pBlock);  
     std::set<CBuilderBlock*> FindConnectedGroup(CBuilderBlock* pStartBlock);  
     void ApplyGroupRenderState(const std::set<CBuilderBlock*>& Group);
-
     // 新增：门实体管理方法
     void CreateDoorForBlock(CBuilderBlock* pBlock);
     void RemoveDoorForBlock(CBuilderBlock* pBlock);

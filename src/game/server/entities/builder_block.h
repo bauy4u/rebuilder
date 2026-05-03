@@ -47,6 +47,11 @@ struct BlockTypeConfig {
     std::function<std::unique_ptr<IBlockBehavior>()> behaviorFactory; // 行为工厂函数  
 };
 
+struct AdjacentResult {
+    CBuilderBlock* Blocks[4];
+    int Count;
+};
+
 class CBuilderBlock : public CPreviewableEntity
 {
 public:
@@ -97,6 +102,7 @@ public:
 
     // 查找相邻的方块，由 Controller 调用
     std::vector<CBuilderBlock*> FindAdjacentBlocks();
+    AdjacentResult FindAdjacentBlocksFast();
 
     // 网格对齐与转换
     vec2 SnapToGrid(vec2 Position) const;

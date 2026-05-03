@@ -1033,6 +1033,7 @@ void CGameClient::OnMessage(int MsgId, CUnpacker *pUnpacker, int Conn, bool Dumm
 {
 	// special messages
 	static_assert((int)NETMSGTYPE_SV_TUNEPARAMS == (int)protocol7::NETMSGTYPE_SV_TUNEPARAMS, "0.6 and 0.7 tune message id do not match");
+	
 	if(MsgId == NETMSGTYPE_SV_TUNEPARAMS)
 	{
 		// unpack the new tuning
@@ -1067,10 +1068,19 @@ void CGameClient::OnMessage(int MsgId, CUnpacker *pUnpacker, int Conn, bool Dumm
 
 	void *pRawMsg = TranslateGameMsg(&MsgId, pUnpacker, Conn);
 
+	if(MsgId == NETMSGTYPE_SV_PREINPUT)  
+	{  
+		CNetMsg_Sv_PreInput *pMsg = (CNetMsg_Sv_PreInput *)pRawMsg;  
+		if(pMsg->m_Owner >= 0 && pMsg->m_Owner < MAX_CLIENTS)  
+			m_aClients[pMsg->m_Owner].m_aPreInputs[pMsg->m_IntendedTick % 200] = *pMsg;  
+		return;  
+	}
+
 	if(!pRawMsg)
 	{
 		// the 0.7 version of this error message is printed on translation
 		// in sixup/translate_game.cpp
+		dbg_msg("translate", "dropped message MsgId=%d", MsgId); 
 		if(!Client()->IsSixup())
 		{
 			char aBuf[256];

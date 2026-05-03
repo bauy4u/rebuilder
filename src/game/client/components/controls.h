@@ -29,6 +29,63 @@ public:
 	int m_aInputDirectionRight[NUM_DUMMIES];
 	int m_aShowHookColl[NUM_DUMMIES];
 
+	int64_t m_AutoRightEnd;  
+	int64_t m_AutoLeftEnd;  
+	int64_t m_AutoHookEnd;
+
+	bool m_bRecording;  
+	bool m_bReplaying;  
+	int m_RecordTargetId;  
+	 
+	int m_ReplayIndex;
+
+	struct SConditionalCmd  
+	{  
+		int64_t m_EndTime;  
+		int m_MaxTriggers;                         // 最大触发次数，-1 表示无限  
+		char m_aCondition[64];  
+		char m_aCommand[IConsole::CMDLINE_LENGTH];  
+	};
+	std::vector<SConditionalCmd> m_vConditionalCmds;
+
+	struct SDeferredCmd  
+	{  
+		int m_Count;                               // 剩余执行次数  
+		char m_aCommand[IConsole::CMDLINE_LENGTH]; // 要执行的命令字符串  
+	};  
+	std::vector<SDeferredCmd> m_vDeferredCmds;
+
+	struct SRecordedFrame  
+	{  
+		int m_Direction;  
+		int m_TargetX;  
+		int m_TargetY;  
+		int m_Jump;  
+		int m_Fire;  
+		int m_Hook;  
+		int m_WantedWeapon;  
+		int m_NextWeapon;  
+		int m_PrevWeapon;  
+	};
+	
+	std::vector<SRecordedFrame> m_vRecordedFrames; 
+	// 新增静态回调函数声明  
+	static void ConAutoRight(IConsole::IResult *pResult, void *pUserData);  
+	static void ConAutoLeft(IConsole::IResult *pResult, void *pUserData);  
+	static void ConAutoJump(IConsole::IResult *pResult, void *pUserData);
+	static void ConAutoSwitch(IConsole::IResult *pResult, void *pUserData);  
+	static void ConAutoFire(IConsole::IResult *pResult, void *pUserData);  
+	static void ConAutoHook(IConsole::IResult *pResult, void *pUserData);
+	static void ConIf(IConsole::IResult *pResult, void *pUserData);
+	static void ConFor(IConsole::IResult *pResult, void *pUserData);
+	static void ConCancelIf(IConsole::IResult *pResult, void *pUserData);
+	static void ConWhile(IConsole::IResult *pResult, void *pUserData);
+	static void ConGetPlayer(IConsole::IResult *pResult, void *pUserData);
+	static void ConMvrcd(IConsole::IResult *pResult, void *pUserData);   // 原 record，改名为 mvrcd  
+	static void ConStop(IConsole::IResult *pResult, void *pUserData);  
+	static void ConRedo(IConsole::IResult *pResult, void *pUserData);
+	bool CheckCondition(const char *pCondition);
+
 	CControls();
 	int Sizeof() const override { return sizeof(*this); }
 
