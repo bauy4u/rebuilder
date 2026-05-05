@@ -8,13 +8,13 @@
 #include <game/server/player.h>
 #include <game/version.h>
 #include "../entities/builder_block.h"
-
 #include <game/mapitems.h>
 #include <engine/shared/protocolglue.h>
 
 #define BREAKING_TYPE_NAME "Breaking"
 #define BREAKING_TEST_TYPE_NAME "TestBreaking"
 
+// All 64 team bits set = every team sees this door initially
 static constexpr unsigned long long ALL_TEAMS_MASK = ~0ULL;
 
 CGameControllerBreaking::CGameControllerBreaking(class CGameContext *pGameServer) :
@@ -22,6 +22,8 @@ CGameControllerBreaking::CGameControllerBreaking(class CGameContext *pGameServer
 {
 	m_pGameType = g_Config.m_SvTestingCommands ? BREAKING_TEST_TYPE_NAME : BREAKING_TYPE_NAME;
 	m_bInitialized = false;
+	m_TeamDemolishCounts.clear();
+	m_TeamDemolishedPositions.clear();
 	dbg_msg("breaking", "Breaking game mode initialized");
 }
 
@@ -54,31 +56,27 @@ void CGameControllerBreaking::AutoGenerateBreakingBlocks()
 				continue;
 
 			vec2 BlockPos = vec2(x * 32.0f + 16.0f, y * 32.0f + 16.0f);
-			CreateBreakingBlockAt(BlockPos, ALL_TEAMS_MASK);
+
+			CBuilderBlock *pBlock = new CBuilderBlock(
+				&GameServer()->m_World, BlockPos, SERVER_DEMO_CLIENT, 0);
+			pBlock->SetState(CPreviewableEntity::STATE_PLACED);
+			RegisterBlock(pBlock);
+
+			if(pBlock->HasCollision())
+			{
+				CreateDoorForBlock(pBlock);
+				// Override door TeamMask: all teams initially see this door
+				GameServer()->Collision()->SetDoorCollisionAt(
+					BlockPos.x, BlockPos.y, TILE_STOPA,
+					pBlock->GetBlockType() == 2 ? 1 : 0, 0, ALL_TEAMS_MASK);
+			}
+
+			MarkBlockGroupDirty(pBlock);
 			Count++;
 		}
 	}
 	SetBlockGroupsDirty();
 	dbg_msg("breaking", "Auto-generated %d NOHOOK blocks from freeze tiles", Count);
-}
-
-CBuilderBlock* CGameControllerBreaking::CreateBreakingBlockAt(vec2 Pos, unsigned long long TeamMask)
-{
-	CBuilderBlock *pBlock = new CBuilderBlock(
-		&GameServer()->m_World, Pos, SERVER_DEMO_CLIENT, 0);
-	pBlock->SetState(CPreviewableEntity::STATE_PLACED);
-	RegisterBlock(pBlock);
-
-	if(pBlock->HasCollision())
-	{
-		CreateDoorForBlock(pBlock);
-		GameServer()->Collision()->SetDoorCollisionAt(
-			Pos.x, Pos.y, TILE_STOPA,
-			pBlock->GetBlockType() == 2 ? 1 : 0, 0, TeamMask);
-	}
-
-	MarkBlockGroupDirty(pBlock);
-	return pBlock;
 }
 
 // --- Tick ---
@@ -105,7 +103,7 @@ void CGameControllerBreaking::Tick()
 	ReleaseNonTeamHooks();
 }
 
-// --- Snap ---
+// --- Snap: integer score instead of time ---
 
 void CGameControllerBreaking::Snap(int SnappingClient)
 {
@@ -175,140 +173,14 @@ void CGameControllerBreaking::Snap(int SnappingClient)
 	GameServer()->SnapSwitchers(SnappingClient);
 }
 
-// --- Demolish ---
-// Builder's normal demolish flow destroys the block (Reset), removes the door,
-// clears outlines, and recalculates groups. Then this callback fires.
-// We record the demolish, and if other teams still need this block, recreate it.
-
-void CGameControllerBreaking::OnBuilderBlockDemolished(int ClientId, vec2 Pos)
-{
-	int TeamId = GameServer()->GetDDRaceTeam(ClientId);
-	uint64_t Key = PosToGridKey(Pos);
-
-	// 1. Record the demolish
-	m_TeamDemolishCounts[TeamId]++;
-	m_TeamDemolishedPositions[TeamId].insert(Key);
-
-	// 2. Compute new TeamMask (builder's flow already destroyed the door)
-	int gx = (int)Pos.x / 32;
-	int gy = (int)Pos.y / 32;
-	int MapIndex = gy * GameServer()->Collision()->GetWidth() + gx;
-
-	CDoorTile DoorTile;
-	GameServer()->Collision()->GetDoorTile(MapIndex, &DoorTile);
-	// Door was set to TILE_AIR by RemoveDoorForBlock — read old mask from our own state
-	unsigned long long Mask = GetActiveTeamMask(Pos);
-	Mask &= ~(1ULL << TeamId);
-	SetActiveTeamMask(Pos, Mask);
-
-	// 3. If other teams still need this block, recreate it immediately
-	if(Mask != 0)
-	{
-		CreateBreakingBlockAt(Pos, Mask);
-	}
-
-	// 4. Release hooks for the demolishing team at this position
-	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
-		pChar; pChar = (CCharacter *)pChar->TypeNext())
-	{
-		if(pChar->Core()->m_HookState == HOOK_GRABBED &&
-		   distance(pChar->Core()->m_HookPos, Pos) < 24.0f &&
-		   pChar->Team() == TeamId)
-		{
-			pChar->ReleaseHook();
-		}
-	}
-
-	// 5. Call parent for neighbor dirty marking and preview recreation
-	CGameControllerBuilder::OnBuilderBlockDemolished(ClientId, Pos);
-}
-
-bool CGameControllerBreaking::CanDemolishBlockAt(vec2 Pos, int ClientId)
-{
-	int TeamId = GameServer()->GetDDRaceTeam(ClientId);
-	if(TeamId <= 0)
-		return true;
-
-	uint64_t Key = PosToGridKey(Pos);
-	auto It = m_TeamDemolishedPositions.find(TeamId);
-	return (It == m_TeamDemolishedPositions.end() || It->second.count(Key) == 0);
-}
-
-// --- Fill: restore demolished block for this team ---
-
-void CGameControllerBreaking::OnBuilderBlockPlaced(int ClientId, vec2 Pos)
-{
-	CGameControllerBuilder::OnBuilderBlockPlaced(ClientId, Pos);
-
-	int TeamId = GameServer()->GetDDRaceTeam(ClientId);
-	uint64_t Key = PosToGridKey(Pos);
-
-	m_TeamDemolishedPositions[TeamId].erase(Key);
-
-	// Add this team's bit back to the active mask
-	unsigned long long Mask = GetActiveTeamMask(Pos);
-	Mask |= (1ULL << TeamId);
-	SetActiveTeamMask(Pos, Mask);
-
-	// Update or create door collision for this team
-	int gx = (int)Pos.x / 32;
-	int gy = (int)Pos.y / 32;
-	int MapIndex = gy * GameServer()->Collision()->GetWidth() + gx;
-
-	CDoorTile DoorTile;
-	GameServer()->Collision()->GetDoorTile(MapIndex, &DoorTile);
-	if(DoorTile.m_Index == TILE_STOPA)
-	{
-		GameServer()->Collision()->SetDoorCollisionAt(
-			Pos.x, Pos.y, TILE_STOPA, DoorTile.m_Flags, DoorTile.m_Number, Mask);
-	}
-	else
-	{
-		GameServer()->Collision()->SetDoorCollisionAt(
-			Pos.x, Pos.y, TILE_STOPA, 1, 0, Mask);
-	}
-}
-
-// --- Team mask tracking (per-position, independent of door entities) ---
-
-unsigned long long CGameControllerBreaking::GetActiveTeamMask(vec2 Pos)
-{
-	uint64_t Key = PosToGridKey(Pos);
-	auto It = m_PosTeamMasks.find(Key);
-	return (It != m_PosTeamMasks.end()) ? It->second : ALL_TEAMS_MASK;
-}
-
-void CGameControllerBreaking::SetActiveTeamMask(vec2 Pos, unsigned long long Mask)
-{
-	uint64_t Key = PosToGridKey(Pos);
-	m_PosTeamMasks[Key] = Mask;
-}
-
-// --- Hook Isolation ---
-
-void CGameControllerBreaking::ReleaseNonTeamHooks()
-{
-	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
-		pChar; pChar = (CCharacter *)pChar->TypeNext())
-	{
-		if(!pChar->IsAlive() || pChar->Core()->m_HookState != HOOK_GRABBED)
-			continue;
-
-		int CharTeam = pChar->Team();
-		vec2 HookPos = pChar->Core()->m_HookPos;
-		unsigned long long Mask = GetActiveTeamMask(HookPos);
-		if(Mask != ALL_TEAMS_MASK && !(Mask & (1ULL << CharTeam)))
-			pChar->ReleaseHook();
-	}
-}
-
-// --- Snap visibility: hide recreated server blocks from teams that demolished them ---
+// --- Team Isolation: Snap visibility ---
 
 bool CGameControllerBreaking::IsBlockVisibleToSnap(int SnappingClient, vec2 Pos, int BlockOwnerId)
 {
 	if(BlockOwnerId >= 0)
 		return IsBlockVisibleTo(BlockOwnerId, SnappingClient);
 
+	// Server-owned block: check if this team has demolished it
 	int TeamId = GameServer()->GetDDRaceTeam(SnappingClient);
 	if(TeamId <= 0)
 		return true;
@@ -332,6 +204,141 @@ bool CGameControllerBreaking::CanPlaceBlockAt(vec2 Pos, int ClientId) const
 	return (TileIdx == TILE_FREEZE || TileIdx == TILE_DFREEZE || TileIdx == TILE_LFREEZE);
 }
 
+// --- Demolish: core logic ---
+
+void CGameControllerBreaking::OnBuilderBlockDemolished(int ClientId, vec2 Pos)
+{
+	int TeamId = GameServer()->GetDDRaceTeam(ClientId);
+	uint64_t Key = PosToGridKey(Pos);
+
+	// 1. Record the demolish for scoring and snap filtering
+	m_TeamDemolishedPositions[TeamId].insert(Key);
+	RecordTeamDemolish(TeamId);
+
+	// 2. Update door collision: remove this team's bit from the mask
+	int gx = (int)Pos.x / 32;
+	int gy = (int)Pos.y / 32;
+	int MapIndex = gy * GameServer()->Collision()->GetWidth() + gx;
+
+	CDoorTile DoorTile;
+	GameServer()->Collision()->GetDoorTile(MapIndex, &DoorTile);
+	if(DoorTile.m_Index == TILE_STOPA)
+	{
+		unsigned long long Mask = DoorTile.m_TeamMask;
+		Mask &= ~(1ULL << TeamId);
+		if(Mask == 0)
+		{
+			// No teams left — clear the collision entirely
+			GameServer()->Collision()->SetDoorCollisionAt(Pos.x, Pos.y, TILE_AIR, 0, 0);
+		}
+		else
+		{
+			GameServer()->Collision()->SetDoorCollisionAt(
+				Pos.x, Pos.y, TILE_STOPA, DoorTile.m_Flags, DoorTile.m_Number, Mask);
+		}
+	}
+
+	// 3. Release hooks grabbing the door for this team
+	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+		pChar; pChar = (CCharacter *)pChar->TypeNext())
+	{
+		if(pChar->Core()->m_HookState == HOOK_GRABBED &&
+		   distance(pChar->Core()->m_HookPos, Pos) < 24.0f)
+		{
+			int CharTeam = pChar->Team();
+			if(CharTeam == TeamId)
+				pChar->ReleaseHook();
+		}
+	}
+
+	// 4. Call parent for neighbor marking and preview recreation
+	CGameControllerBuilder::OnBuilderBlockDemolished(ClientId, Pos);
+}
+
+bool CGameControllerBreaking::CanDemolishBlockAt(vec2 Pos, int ClientId)
+{
+	int TeamId = GameServer()->GetDDRaceTeam(ClientId);
+	if(TeamId <= 0)
+		return true;
+
+	uint64_t Key = PosToGridKey(Pos);
+	auto It = m_TeamDemolishedPositions.find(TeamId);
+	if(It != m_TeamDemolishedPositions.end() && It->second.count(Key) > 0)
+		return false;
+	return true;
+}
+
+// --- Fill (gun placement): restore demolished block ---
+
+void CGameControllerBreaking::OnBuilderBlockPlaced(int ClientId, vec2 Pos)
+{
+	CGameControllerBuilder::OnBuilderBlockPlaced(ClientId, Pos);
+
+	int TeamId = GameServer()->GetDDRaceTeam(ClientId);
+	uint64_t Key = PosToGridKey(Pos);
+
+	// Remove from demolished set so the block is visible to this team again
+	auto It = m_TeamDemolishedPositions.find(TeamId);
+	if(It != m_TeamDemolishedPositions.end())
+		It->second.erase(Key);
+
+	// Restore door collision for this team
+	int gx = (int)Pos.x / 32;
+	int gy = (int)Pos.y / 32;
+	int MapIndex = gy * GameServer()->Collision()->GetWidth() + gx;
+
+	CDoorTile DoorTile;
+	GameServer()->Collision()->GetDoorTile(MapIndex, &DoorTile);
+
+	if(DoorTile.m_Index == TILE_STOPA)
+	{
+		// Door exists: add this team's bit back
+		unsigned long long Mask = DoorTile.m_TeamMask;
+		Mask |= (1ULL << TeamId);
+		GameServer()->Collision()->SetDoorCollisionAt(
+			Pos.x, Pos.y, TILE_STOPA, DoorTile.m_Flags, DoorTile.m_Number, Mask);
+	}
+	else if(DoorTile.m_Index == 0)
+	{
+		// Door was fully cleared (all teams demolished). Recreate it for this team.
+		GameServer()->Collision()->SetDoorCollisionAt(
+			Pos.x, Pos.y, TILE_STOPA, 1, 0, (1ULL << TeamId));
+	}
+}
+
+void CGameControllerBreaking::RecordTeamDemolish(int TeamId)
+{
+	m_TeamDemolishCounts[TeamId]++;
+}
+
+// --- Hook Isolation ---
+
+void CGameControllerBreaking::ReleaseNonTeamHooks()
+{
+	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+		pChar; pChar = (CCharacter *)pChar->TypeNext())
+	{
+		if(!pChar->IsAlive())
+			continue;
+		if(pChar->Core()->m_HookState != HOOK_GRABBED)
+			continue;
+
+		int CharTeam = pChar->Team();
+		vec2 HookPos = pChar->Core()->m_HookPos;
+		int gx = (int)HookPos.x / 32;
+		int gy = (int)HookPos.y / 32;
+		int MapIndex = gy * GameServer()->Collision()->GetWidth() + gx;
+
+		CDoorTile DoorTile;
+		GameServer()->Collision()->GetDoorTile(MapIndex, &DoorTile);
+		if(DoorTile.m_Index == TILE_STOPA && DoorTile.m_TeamMask != 0)
+		{
+			if(!(DoorTile.m_TeamMask & (1ULL << CharTeam)))
+				pChar->ReleaseHook();
+		}
+	}
+}
+
 // --- Start / Finish ---
 
 void CGameControllerBreaking::HandleCharacterTiles(CCharacter *pChr, int MapIndex)
@@ -347,14 +354,20 @@ void CGameControllerBreaking::HandleCharacterTiles(CCharacter *pChr, int MapInde
 		int TeamId = GameServer()->GetDDRaceTeam(ClientId);
 		m_TeamDemolishCounts[TeamId] = 0;
 		m_TeamDemolishedPositions[TeamId].clear();
+
+		// Reset all door masks for this team on race restart
+		// (This is heavy; for now we just clear tracking and doors stay)
 	}
 }
+
+// --- Finish Message ---
 
 void CGameControllerBreaking::GetFinishMessage(int ClientId, float Time, char *pBuf, int BufSize)
 {
 	int TeamId = GameServer()->GetDDRaceTeam(ClientId);
+	int DemoCount = GetTeamDemolishCount(TeamId);
 	str_format(pBuf, BufSize, "%s以拆除%d个方块的成绩通关了地图！",
-		GameServer()->Server()->ClientName(ClientId), GetTeamDemolishCount(TeamId));
+		GameServer()->Server()->ClientName(ClientId), DemoCount);
 }
 
 int CGameControllerBreaking::GetTeamDemolishCount(int TeamId) const
