@@ -75,12 +75,13 @@ CBuilderBlock* CGameControllerBreaking::CreateBreakingBlockAt(vec2 Pos, unsigned
 			pBlock->GetBlockType() == 2 ? 1 : 0, 0, TeamMask);
 	}
 
-	// Initialize position mask tracking
 	SetActiveTeamMask(Pos, TeamMask);
+	MarkBlockGroupDirty(pBlock);
+	SetBlockGroupsDirty();
 	return pBlock;
 }
 
-// --- Tick: skip builder's merge system, freeze check, and selection ---
+// --- Tick ---
 
 void CGameControllerBreaking::Tick()
 {
@@ -90,10 +91,12 @@ void CGameControllerBreaking::Tick()
 		m_bInitialized = true;
 	}
 
-	// Call DDRace::Tick directly — skip builder's merge, freeze, selection
-	CGameControllerDDRace::Tick();
+	// Use builder's full Tick: DDRace, block groups, weapon switching, previews, broadcast
+	// Freeze check is harmless (no FREEZE-type blocks in Breaking)
+	// Selection stage is always NONE (no F3 UI)
+	CGameControllerBuilder::Tick();
 
-	// Score override
+	// Score override: each player shows their team's demolish count
 	for(int i = 0; i < MAX_CLIENTS; i++)
 	{
 		if(GameServer()->m_apPlayers[i])
@@ -188,12 +191,10 @@ void CGameControllerBreaking::OnBuilderBlockDemolished(int ClientId, vec2 Pos)
 	m_TeamDemolishCounts[TeamId]++;
 	m_TeamDemolishedPositions[TeamId].insert(Key);
 
-	// Update team mask
+	// Update team mask and recreate block for remaining teams
 	unsigned long long Mask = GetActiveTeamMask(Pos);
 	Mask &= ~(1ULL << TeamId);
 	SetActiveTeamMask(Pos, Mask);
-
-	// Recreate block for remaining teams
 	if(Mask != 0)
 		CreateBreakingBlockAt(Pos, Mask);
 
@@ -204,11 +205,10 @@ void CGameControllerBreaking::OnBuilderBlockDemolished(int ClientId, vec2 Pos)
 		if(pChar->Core()->m_HookState == HOOK_GRABBED &&
 		   distance(pChar->Core()->m_HookPos, Pos) < 24.0f &&
 		   pChar->Team() == TeamId)
-		{
 			pChar->ReleaseHook();
-		}
 	}
 
+	// Builder's callback: marks neighbors dirty, updates preview, releases hooks
 	CGameControllerBuilder::OnBuilderBlockDemolished(ClientId, Pos);
 }
 
