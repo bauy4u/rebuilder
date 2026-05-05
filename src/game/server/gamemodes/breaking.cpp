@@ -189,25 +189,24 @@ void CGameControllerBreaking::OnBuilderBlockDemolished(int ClientId, vec2 Pos)
 	m_TeamDemolishCounts[TeamId]++;
 	m_TeamDemolishedPositions[TeamId].insert(Key);
 
-	// 2. Compute new TeamMask (builder's flow already destroyed the door)
-	int gx = (int)Pos.x / 32;
-	int gy = (int)Pos.y / 32;
-	int MapIndex = gy * GameServer()->Collision()->GetWidth() + gx;
+	// 2. Invalidate old block's group data before recreating
+	CBuilderBlock* pOldBlock = GetBlockAtPos(Pos);
+	if(pOldBlock)
+		InvalidateBlockGroup(pOldBlock);
 
-	CDoorTile DoorTile;
-	GameServer()->Collision()->GetDoorTile(MapIndex, &DoorTile);
-	// Door was set to TILE_AIR by RemoveDoorForBlock — read old mask from our own state
+	// 3. Compute new TeamMask (builder's flow already destroyed the door)
 	unsigned long long Mask = GetActiveTeamMask(Pos);
 	Mask &= ~(1ULL << TeamId);
 	SetActiveTeamMask(Pos, Mask);
 
-	// 3. If other teams still need this block, recreate it immediately
+	// 4. If other teams still need this block, recreate it immediately
 	if(Mask != 0)
-	{
 		CreateBreakingBlockAt(Pos, Mask);
-	}
 
-	// 4. Release hooks for the demolishing team at this position
+	// 5. Call parent for neighbor dirty marking and preview recreation
+	CGameControllerBuilder::OnBuilderBlockDemolished(ClientId, Pos);
+
+	// 6. Release hooks for the demolishing team at this position
 	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
 		pChar; pChar = (CCharacter *)pChar->TypeNext())
 	{
@@ -218,9 +217,6 @@ void CGameControllerBreaking::OnBuilderBlockDemolished(int ClientId, vec2 Pos)
 			pChar->ReleaseHook();
 		}
 	}
-
-	// 5. Call parent for neighbor dirty marking and preview recreation
-	CGameControllerBuilder::OnBuilderBlockDemolished(ClientId, Pos);
 }
 
 bool CGameControllerBreaking::CanDemolishBlockAt(vec2 Pos, int ClientId)
