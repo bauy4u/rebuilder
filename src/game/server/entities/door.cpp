@@ -65,7 +65,7 @@ void CDoor::Snap(int SnappingClient)
 	if(m_pOwner)
 	{
 		CGameControllerBuilder* pCtrl = (CGameControllerBuilder*)GameServer()->m_pController;
-		if(pCtrl && !pCtrl->IsBlockVisibleToSnap(SnappingClient, m_Pos, m_pOwner->GetOwnerId()))
+		if(pCtrl && !pCtrl->IsBlockVisibleTo(m_pOwner->GetOwnerId(), SnappingClient))
 			return;
 	}
 
