@@ -20,6 +20,8 @@ const BlockTypeConfig CBuilderBlock::s_BlockConfigs[] = {
      []() { return std::make_unique<CFreezeBlockBehavior>(); }},  
     {2, "HOOK", "钩住的方块", TILE_STOPA, true, LASERTYPE_SHOTGUN, 0x00FF00,  
      []() { return std::make_unique<CNohookBlockBehavior>(); }}, 
+	{3, "SPEEDUP", "加速箭头", TILE_AIR, false, LASERTYPE_RIFLE, 0xFFFF00,
+	 []() { return std::make_unique<CSpeedupBlockBehavior>(); }},
 };  
   
 const int CBuilderBlock::s_NumBlockTypes = sizeof(s_BlockConfigs) / sizeof(s_BlockConfigs[0]);
@@ -30,7 +32,9 @@ CBuilderBlock::CBuilderBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int 
     m_RenderState(RENDER_INDIVIDUAL),  
     m_BlockType(BlockType),  
     m_pBehavior(nullptr)  ,
-    m_pDoorEntity(nullptr) 
+    m_pDoorEntity(nullptr) ,
+	m_Angle(0.0f),
+	m_Force(0)
 {  
     // 验证方块类型有效性  
     if(m_BlockType < 0 || m_BlockType >= s_NumBlockTypes)  
@@ -56,6 +60,13 @@ CBuilderBlock::CBuilderBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int 
       
     m_ProximityRadius = 16.0f;  
     m_Pos = SnapToGrid(Pos);  
+
+	// SPEEDUP预览状态预分配3条激光ID
+	if(m_BlockType == 3)
+	{
+		for(int i = 0; i < 3; i++)
+			m_LaserIds.push_back(Server()->SnapNewId());
+	}
 }
   
 CBuilderBlock::~CBuilderBlock()            
@@ -84,6 +95,10 @@ CBuilderBlock::~CBuilderBlock()
 
         // 从网格索引中移除
         pController->UnregisterBlock(this);
+
+        // 已放置方块被销毁时减少玩家方块计数
+        if(m_State == STATE_PLACED)
+        	pController->DecrementPlayerBlockCount(m_OwnerId);
     }      
 }
   
@@ -104,12 +119,20 @@ void CBuilderBlock::Snap(int SnappingClient)
     if(NetworkClipped(SnappingClient))
         return;
 
+        // 队伍隔离：不同队伍不可见
+        CGameControllerBuilder* pCtrl = (CGameControllerBuilder*)GameServer()->m_pController;
+        if(pCtrl && !pCtrl->IsBlockVisibleToSnap(SnappingClient, m_Pos, m_OwnerId))
+        	return;
+
     if(m_State == STATE_PLACED)
     {
         switch(m_RenderState)
         {
         case RENDER_INDIVIDUAL:
-            DrawPlacedBlockLasers(SnappingClient);
+            if(m_BlockType == 3)
+            	DrawSpeedupArrows(SnappingClient);
+            else
+            	DrawPlacedBlockLasers(SnappingClient);
             break;
         case RENDER_AS_LEADER:
             // 调用新的轮廓绘制函数，而不是 DrawMergedBlocks
@@ -122,12 +145,15 @@ void CBuilderBlock::Snap(int SnappingClient)
     }
     else if(m_State == STATE_PREVIEW)
     {
-        CPreviewableEntity::Snap(SnappingClient);
-    }
+    	if(m_BlockType == 3)
+    		DrawSpeedupArrows(SnappingClient);
+    	else
+    		CPreviewableEntity::Snap(SnappingClient);
+		}
 }
-  
-bool CBuilderBlock::CanPlaceAt(vec2 Pos)  
-{  
+
+bool CBuilderBlock::CanPlaceAt(vec2 Pos)
+{
     // 首先将位置对齐到网格  
     vec2 GridPos = SnapToGrid(Pos);  
       
@@ -139,6 +165,13 @@ bool CBuilderBlock::CanPlaceAt(vec2 Pos)
     // 稍微缩小检测盒子，避免边界接触问题  
     vec2 TestSize = m_PreviewSize - vec2(4, 4); // 减少4像素避免边界问题  
       
+
+    // 检查玩家方块数量限制
+    {
+    	CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
+    	if(pController && !pController->CanPlayerPlaceBlock(m_OwnerId))
+    		return false;
+    }
     if(GameServer()->Collision()->TestBox(GridPos, TestSize))  
         return false;  
       
@@ -149,8 +182,12 @@ bool CBuilderBlock::CanPlaceAt(vec2 Pos)
         CBuilderBlock* pExisting = pController->GetBlockAtPos(GridPos);
         if(pExisting && pExisting != this && pExisting->IsPlaced())
             return false;
-    }  
-      
+
+        // Controller-level placement restriction (e.g. Breaking: only on freeze tiles)
+        if(!pController->CanPlaceBlockAt(GridPos, m_OwnerId))
+            return false;
+    }
+
     return true;  
 }
   
@@ -230,6 +267,36 @@ vec2 CBuilderBlock::ConvertFromGrid(int GridX, int GridY) const
     // 返回网格中心位置  
     return vec2(GridX * 32.0f + 16.0f, GridY * 32.0f + 16.0f);  
 }
+void CBuilderBlock::DrawSpeedupArrows(int SnappingClient)
+{
+	if(m_LaserIds.size() < 3)
+		return;
+
+	int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
+	vec2 Dir = direction(m_Angle);
+	vec2 Perp = vec2(-Dir.y, Dir.x);
+	vec2 Center = m_Pos;
+
+	// 三道激光共享顶点，张角~70度
+	vec2 Vertex = Center + Dir * 14.0f;
+	vec2 LeftWing = Center + Perp * 12.0f;
+	vec2 RightWing = Center - Perp * 12.0f;
+	vec2 Back = Center - Dir * 18.0f;
+
+	GameServer()->SnapLaserObject(
+		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
+		m_LaserIds[0], Vertex, LeftWing,
+		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0xFFFF00);
+	GameServer()->SnapLaserObject(
+		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
+		m_LaserIds[1], Vertex, RightWing,
+		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0xFFFF00);
+	GameServer()->SnapLaserObject(
+		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
+		m_LaserIds[2], Vertex, Back,
+		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0xFFFF00);
+}
+
 void CBuilderBlock::DrawPlacedBlockLasers(int SnappingClient)  
 {  
     // 获取方块类型配置  
@@ -285,6 +352,11 @@ std::vector<CBuilderBlock*> CBuilderBlock::FindAdjacentBlocks()
     int gy = ConvertToGridY(m_Pos.y);
     int selfBlockType = GetBlockType();
 
+
+
+    // SPEEDUP不参与方块合并
+    if(selfBlockType == 3)
+    	return AdjacentBlocks;
     static const int dx[] = {0, 1, 0, -1};
     static const int dy[] = {-1, 0, 1, 0};
     for(int i = 0; i < 4; i++)
@@ -313,6 +385,10 @@ AdjacentResult CBuilderBlock::FindAdjacentBlocksFast()
     int gy = ConvertToGridY(m_Pos.y);
     int selfBlockType = GetBlockType();
 
+    // SPEEDUP不参与方块合并
+    if(selfBlockType == 3)
+    	return Result;
+
     static const int dx[] = {0, 1, 0, -1};
     static const int dy[] = {-1, 0, 1, 0};
     for(int i = 0; i < 4; i++)
@@ -335,11 +411,11 @@ void CBuilderBlock::SetStateIndividual()
     if(IsMarkedForDestroy())
         return;
     m_RenderState = RENDER_INDIVIDUAL;
-    // 预分配4个LaserIds（4条边）
-    while(m_LaserIds.size() < 4)
+    // SPEEDUP用3条激光箭头，其他方块用4条边
+    int needed = (m_BlockType == 3) ? 3 : 4;
+    while(m_LaserIds.size() < needed)
         m_LaserIds.push_back(Server()->SnapNewId());
-    // 释放多余的
-    while(m_LaserIds.size() > 4)
+    while(m_LaserIds.size() > needed)
     {
         Server()->SnapFreeId(m_LaserIds.back());
         m_LaserIds.pop_back();
@@ -420,6 +496,37 @@ const BlockTypeConfig* CBuilderBlock::GetBlockTypeConfig(int blockType)
     if(blockType < 0 || blockType >= s_NumBlockTypes)  
         return nullptr;  
     return &s_BlockConfigs[blockType];  
+}
+
+void CSpeedupBlockBehavior::OnTick(CBuilderBlock* pBlock, CGameWorld* pGameWorld)
+{
+	if(!pBlock || !pGameWorld)
+		return;
+	vec2 Dir = direction(pBlock->GetAngle());
+	float Force = pBlock->GetForce() / 50.0f;
+
+	for(CCharacter *pChar = (CCharacter *)pGameWorld->FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+		pChar; pChar = (CCharacter *)pChar->TypeNext())
+	{
+		if(!pChar->IsAlive())
+			continue;
+		if(distance(pChar->GetPos(), pBlock->GetPos()) < 28.0f)
+		{
+			// 队伍隔离：只加速同队玩家
+			if(pBlock->GetOwnerId() >= 0)
+			{
+				CGameControllerBuilder* pCtrl = (CGameControllerBuilder*)pGameWorld->GameServer()->m_pController;
+				if(pCtrl && !pCtrl->IsBlockVisibleTo(pBlock->GetOwnerId(), pChar->GetPlayer()->GetCid()))
+					continue;
+			}
+			pChar->AddVelocity(Dir * Force);
+		}
+	}
+}
+
+void CSpeedupBlockBehavior::OnPlayerTouch(CBuilderBlock* pBlock, CCharacter* pCharacter)
+{
+	// 加速通过OnTick持续生效，无需OnPlayerTouch
 }
 
 void CFreezeBlockBehavior::OnTick(CBuilderBlock* pBlock, CGameWorld* pGameWorld)

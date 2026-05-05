@@ -514,6 +514,13 @@ void IGameController::HandleCharacterTiles(CCharacter *pChr, int MapIndex)
 	// Do nothing by default
 }
 
+void IGameController::GetFinishMessage(int ClientId, float Time, char *pBuf, int BufSize)
+{
+	str_format(pBuf, BufSize, "%s finished in: %d minute(s) %5.2f second(s)",
+		GameServer()->Server()->ClientName(ClientId), (int)Time / 60,
+		Time - ((int)Time / 60 * 60));
+}
+
 void IGameController::DoWarmup(int Seconds)
 {
 	if(Seconds < 0)

@@ -2779,6 +2779,8 @@ if(SERVER)
     gamemodes/mod.h
     gamemodes/builder.cpp
     gamemodes/builder.h
+    gamemodes/breaking.cpp
+    gamemodes/breaking.h
     gameworld.cpp
     gameworld.h
     mutes.cpp

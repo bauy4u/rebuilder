@@ -15,13 +15,14 @@ class CDoor : public CEntity
 
 public:
 	CDoor(CGameWorld *pGameWorld, vec2 Pos, float Rotation, int Length,
-		int Number);
+			int Number, bool Hookable = false);
 
 	void Reset() override;
 	void Snap(int SnappingClient) override;
 	class CBuilderBlock* m_pOwner;  
 	int m_Length;
 	vec2 m_Direction;
+	bool m_Hookable;
 };
 
 #endif // GAME_SERVER_ENTITIES_DOOR_H

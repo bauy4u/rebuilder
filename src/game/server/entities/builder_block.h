@@ -36,6 +36,14 @@ public:
     void OnPlayerTouch(CBuilderBlock* pBlock, CCharacter* pCharacter) override;  
 };
 
+// SPEEDUP方块行为
+class CSpeedupBlockBehavior : public IBlockBehavior
+{
+public:
+	void OnTick(CBuilderBlock* pBlock, CGameWorld* pGameWorld) override;
+	void OnPlayerTouch(CBuilderBlock* pBlock, CCharacter* pCharacter) override;
+};
+
 struct BlockTypeConfig {  
     int id;  
     const char* name;  
@@ -72,6 +80,8 @@ private:
     static const int s_NumBlockTypes;
     // 碰撞相关
     bool m_HasCollision;
+	float m_Angle;
+	int m_Force;
 
     // 状态与缓存
     ERenderState m_RenderState;
@@ -80,6 +90,7 @@ private:
 
     // 内部绘制函数
     void DrawPlacedBlockLasers(int SnappingClient);
+	void DrawSpeedupArrows(int SnappingClient);
     void DrawCustomOutline(int SnappingClient);
 
 public:
@@ -129,6 +140,10 @@ public:
 
     int GetBlockType() const { return m_BlockType; }  
     static const BlockTypeConfig* GetBlockTypeConfig(int blockType);  
+	void SetForce(int Force) { m_Force = Force; }
+	int GetForce() const { return m_Force; }
+	void SetAngle(float Angle) { m_Angle = Angle; }
+	float GetAngle() const { return m_Angle; }
     static int GetNumBlockTypes() { return s_NumBlockTypes; }  
     void OnDoorDestroyed() { m_pDoorEntity = nullptr; }  
 

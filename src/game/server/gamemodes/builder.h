@@ -16,6 +16,15 @@ class CDoor;
 
 
   
+
+enum ESelectionStage
+{
+	SELECTSTAGE_NONE = 0,
+	SELECTSTAGE_BLOCKTYPE = 1,
+	SELECTSTAGE_ANGLE = 2,
+	SELECTSTAGE_SPEED = 3,
+};
+
 class CGameControllerBuilder : public CGameControllerDDRace  
 {  
 private:  
@@ -23,10 +32,18 @@ private:
     int m_aPlayerLastWeapon[MAX_CLIENTS];  
     bool m_aPlayerInBuildMode[MAX_CLIENTS];  
     bool m_aPlayerInDemolishMode[MAX_CLIENTS];
-    bool m_aPlayerInSelectionMode[MAX_CLIENTS];  
+	int m_aPlayerSelectionStage[MAX_CLIENTS];
     int m_aPlayerSelectedBlockType[MAX_CLIENTS];  
     vec2 m_aPlayerLockedPosition[MAX_CLIENTS];
     int m_aPlayerSelectionExitTick[MAX_CLIENTS];
+	int m_aPlayerBlockCount[MAX_CLIENTS];
+	static constexpr int MAX_BLOCKS_PER_PLAYER = 120;
+	float m_aPlayerPendingAngle[MAX_CLIENTS];
+	int m_aPlayerPendingForce[MAX_CLIENTS];
+	int m_aPlayerPrevNextWeapon[MAX_CLIENTS];
+	int m_aPlayerPrevPrevWeapon[MAX_CLIENTS];
+	int m_aPlayerStageLaserIds[MAX_CLIENTS][3];
+	
 
     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
     const char* GetBlockTypeName(int BlockType);  
@@ -66,8 +83,6 @@ private:
     // 网格空间索引 (Phase 1)
     std::unordered_map<uint64_t, CBuilderBlock*> m_BlockGrid;
 
-    static uint64_t GridKey(int gx, int gy) { return ((uint64_t)(unsigned int)gx << 32) | (unsigned int)gy; }
-    static uint64_t PosToGridKey(vec2 Pos) { return GridKey((int)Pos.x / 32, (int)Pos.y / 32); }
 
     // 分帧处理常量 (Phase 6)
     static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 32;
@@ -95,21 +110,26 @@ public:
     void ClearPlayerPreviewEntities(int ClientId);  
     void OnPreviewEntityDestroyed(int ClientId, class CPreviewableEntity *pEntity);  
 
-    void OnBuilderBlockPlaced(int ClientId, vec2 Pos);
+    virtual void OnBuilderBlockPlaced(int ClientId, vec2 Pos);
 
     // 拆除模式管理方法  
     void EnterDemolishMode(int ClientId);  
     void ExitDemolishMode(int ClientId);  
     bool IsInDemolishMode(int ClientId) const;  
     void CreateDemolishPreview(int ClientId);
-    void OnBuilderBlockDemolished(int ClientId, vec2 Pos);
+    virtual void OnBuilderBlockDemolished(int ClientId, vec2 Pos);
     void SetBlockGroupsDirty() { m_bBlockGroupsDirty = true; } 
 
     const std::unordered_map<CBuilderBlock*, std::vector<std::pair<vec2, vec2>>>& GetBlockOutlines() const { return m_BlockOutlines; }  
     void ClearBlockOutline(CBuilderBlock* pBlock);
 
+	virtual bool IsBlockVisibleTo(int BlockOwnerId, int SnappingClient);
+	virtual bool IsBlockVisibleToSnap(int SnappingClient, vec2 Pos, int BlockOwnerId) { return IsBlockVisibleTo(BlockOwnerId, SnappingClient); }
+	virtual bool CanPlaceBlockAt(vec2 Pos, int ClientId) const { return true; }
+	virtual bool ShouldDestroyBlockOnDemolish() { return true; }
+	virtual bool CanDemolishBlockAt(vec2 Pos, int ClientId) { return true; }
     void HandleF3Input(int ClientId);  
-    bool IsInSelectionMode(int ClientId) const;
+	bool IsInSelectionMode(int ClientId) const;
     // 方块选择模式管理方法  
     void EnterSelectionMode(int ClientId);  
     void ExitSelectionMode(int ClientId);  
@@ -118,6 +138,11 @@ public:
 
     void SendImmediateBroadcast(int ClientId);
 
+	void ClearPlayerBlocks(int ClientId);
+	void DecrementPlayerBlockCount(int ClientId) { if(ClientId >= 0 && ClientId < MAX_CLIENTS && m_aPlayerBlockCount[ClientId] > 0) m_aPlayerBlockCount[ClientId]--; }
+	void IncrementPlayerBlockCount(int ClientId) { if(ClientId >= 0 && ClientId < MAX_CLIENTS) m_aPlayerBlockCount[ClientId]++; }
+	bool CanPlayerPlaceBlock(int ClientId) const { return GetPlayerBlockCount(ClientId) < MAX_BLOCKS_PER_PLAYER; }
+	int GetPlayerBlockCount(int ClientId) const { return (ClientId >= 0 && ClientId < MAX_CLIENTS) ? m_aPlayerBlockCount[ClientId] : 0; }
     int GetPlayerSelectionExitTick(int ClientId) const   
     {   
         if(ClientId < 0 || ClientId >= MAX_CLIENTS) return 0;  
@@ -143,7 +168,12 @@ public:
     void UnregisterBlock(CBuilderBlock* pBlock);
     CBuilderBlock* GetBlockAtGrid(int gx, int gy);
     CBuilderBlock* GetBlockAtPos(vec2 Pos);
+    static uint64_t GridKey(int gx, int gy) { return ((uint64_t)(unsigned int)gx << 32) | (unsigned int)gy; }
+    static uint64_t PosToGridKey(vec2 Pos) { return GridKey((int)Pos.x / 32, (int)Pos.y / 32); }
+
     bool IsBlockValid(CBuilderBlock* pBlock);
+
+    bool m_aPlayerRemainBlocks[MAX_CLIENTS];
     
 };  
   

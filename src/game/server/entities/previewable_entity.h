@@ -53,7 +53,8 @@ public:
       
     // 获取器  
     bool IsPreview() const { return m_State == STATE_PREVIEW; }  
-    bool IsPlaced() const { return m_State == STATE_PLACED; }  
+    bool IsPlaced() const { return m_State == STATE_PLACED; }
+	void SetState(EPreviewState State) { m_State = State; }  
     int GetOwnerId() const { return m_OwnerId; }  
     vec2 GetPreviewSize() const { return m_PreviewSize; }  
     void SetPlaceCooldown(int Cooldown) { m_PlaceCooldown = Cooldown; }  

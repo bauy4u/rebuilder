@@ -263,7 +263,7 @@ static int GetMoveRestrictions(int Direction, int Tile, int Flags)
 	return Result & GetMoveRestrictionsMask(Direction);
 }
 
-int CCollision::GetMoveRestrictions(CALLBACK_SWITCHACTIVE pfnSwitchActive, void *pUser, vec2 Pos, float Distance, int OverrideCenterTileIndex) const
+int CCollision::GetMoveRestrictions(CALLBACK_SWITCHACTIVE pfnSwitchActive, void *pUser, vec2 Pos, float Distance, int OverrideCenterTileIndex, int Team) const
 {
 	static const vec2 DIRECTIONS[NUM_MR_DIRS] =
 		{
@@ -305,7 +305,10 @@ int CCollision::GetMoveRestrictions(CALLBACK_SWITCHACTIVE pfnSwitchActive, void 
 			if(in_range(DoorTile.m_Number, 0, m_HighestSwitchNumber) &&
 				pfnSwitchActive(DoorTile.m_Number, pUser))
 			{
-				Restrictions |= ::GetMoveRestrictions(d, DoorTile.m_Index, DoorTile.m_Flags);
+				// Team filter: if TeamMask is 0 (no filter), all teams see it.
+				// Otherwise only teams with their bit set in the mask.
+				if(DoorTile.m_TeamMask == 0 || (DoorTile.m_TeamMask & (1ULL << Team)))
+					Restrictions |= ::GetMoveRestrictions(d, DoorTile.m_Index, DoorTile.m_Flags);
 			}
 		}
 	}
@@ -399,6 +402,18 @@ int CCollision::IntersectLineTeleHook(vec2 Pos0, vec2 Pos1, vec2 *pOutCollision,
 		else if(IsHookBlocker(ix, iy, Pos0, Pos1))
 		{
 			hit = TILE_NOHOOK;
+		}
+		if(!hit)
+		{
+			CDoorTile DoorTile;
+			GetDoorTile(Index, &DoorTile);
+			if(DoorTile.m_Index == TILE_STOPA)
+			{
+				if(DoorTile.m_Flags)
+					hit = TILE_SOLID;
+				else
+					hit = TILE_NOHOOK;
+			}
 		}
 		if(hit)
 		{
@@ -1082,7 +1097,7 @@ void CCollision::SetCollisionAt(float x, float y, int Index)
 	m_pTiles[Ny * m_Width + Nx].m_Index = Index;
 }
 
-void CCollision::SetDoorCollisionAt(float x, float y, int Type, int Flags, int Number)
+void CCollision::SetDoorCollisionAt(float x, float y, int Type, int Flags, int Number, unsigned long long TeamMask)
 {
 	if(!m_pDoor)
 		return;
@@ -1092,6 +1107,7 @@ void CCollision::SetDoorCollisionAt(float x, float y, int Type, int Flags, int N
 	m_pDoor[Ny * m_Width + Nx].m_Index = Type;
 	m_pDoor[Ny * m_Width + Nx].m_Flags = Flags;
 	m_pDoor[Ny * m_Width + Nx].m_Number = Number;
+	m_pDoor[Ny * m_Width + Nx].m_TeamMask = TeamMask;
 }
 
 void CCollision::GetDoorTile(int Index, CDoorTile *pDoorTile) const
@@ -1101,6 +1117,7 @@ void CCollision::GetDoorTile(int Index, CDoorTile *pDoorTile) const
 		pDoorTile->m_Index = 0;
 		pDoorTile->m_Flags = 0;
 		pDoorTile->m_Number = 0;
+		pDoorTile->m_TeamMask = 0;
 		return;
 	}
 	*pDoorTile = m_pDoor[Index];

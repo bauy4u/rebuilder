@@ -41,6 +41,7 @@ public:
     static const BlockTypeRenderConfig* GetBlockConfig(int blockType);  
       
 private:  
+	void DrawRotatingArrow(int SnappingClient);
     void DrawRotatingCube(int SnappingClient);  
     
 };  

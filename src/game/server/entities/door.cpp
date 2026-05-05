@@ -2,6 +2,7 @@
 #include "door.h"
 #include "character.h"
 #include "builder_block.h"
+#include <game/server/gamemodes/builder.h>
 
 #include <game/generated/protocol.h>
 #include <game/mapitems.h>
@@ -10,9 +11,10 @@
 #include <game/server/gamecontext.h>
 #include <game/server/player.h>
 
-CDoor::CDoor(CGameWorld *pGameWorld, vec2 Pos, float Rotation, int Length, int Number) :  
+CDoor::CDoor(CGameWorld *pGameWorld, vec2 Pos, float Rotation, int Length, int Number, bool Hookable) :  
     CEntity(pGameWorld, CGameWorld::ENTTYPE_LASER),  
-    m_pOwner(nullptr)  // 初始化拥有者指针  
+    m_pOwner(nullptr) , // 初始化拥有者指针  
+    m_Hookable(Hookable)
 {  
     m_Number = Number;  
     m_Pos = Pos;  
@@ -36,7 +38,7 @@ void CDoor::ResetCollision()
 		if(GameServer()->Collision()->CheckPoint(CurrentPos))
 			break;
 		else
-			GameServer()->Collision()->SetDoorCollisionAt(CurrentPos.x, CurrentPos.y, TILE_STOPA, 0, m_Number);
+			GameServer()->Collision()->SetDoorCollisionAt(CurrentPos.x, CurrentPos.y, TILE_STOPA, m_Hookable ? 1 : 0, m_Number);
 	}
 }
 
@@ -55,7 +57,17 @@ void CDoor::Snap(int SnappingClient)
 
 
 	if(NetworkClipped(SnappingClient, m_Pos) && NetworkClipped(SnappingClient, m_To))
+	{
 		return;
+	}
+
+	// 队伍隔离：门的可见性与所属方块一致
+	if(m_pOwner)
+	{
+		CGameControllerBuilder* pCtrl = (CGameControllerBuilder*)GameServer()->m_pController;
+		if(pCtrl && !pCtrl->IsBlockVisibleTo(m_pOwner->GetOwnerId(), SnappingClient))
+			return;
+	}
 
 	int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
 

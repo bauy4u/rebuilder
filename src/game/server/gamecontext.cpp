@@ -32,6 +32,7 @@
 #include "entities/character.h"
 #include "gamemodes/DDRace.h"
 #include "gamemodes/builder.h"
+#include "gamemodes/breaking.h"
 #include "gamemodes/mod.h"
 #include "player.h"
 #include "score.h"
@@ -4126,6 +4127,8 @@ void CGameContext::OnInit(const void *pPersistentData)
 		m_pController = new CGameControllerMod(this);
 	else if(!str_comp_nocase(Config()->m_SvGametype, "builder"))  
     	m_pController = new CGameControllerBuilder(this);
+	else if(!str_comp_nocase(Config()->m_SvGametype, "breaking"))
+		m_pController = new CGameControllerBreaking(this);
 	else
 		m_pController = new CGameControllerDDRace(this);
 

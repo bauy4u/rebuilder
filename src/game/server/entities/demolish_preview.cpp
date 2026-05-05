@@ -64,38 +64,34 @@ void CDemolishPreview::OnPlaced()
         return;    
   
     if(m_pTargetBlock && m_pTargetBlock->IsPlaced())    
-    {    
-        vec2 BlockPos = m_pTargetBlock->GetPos();    
-  
-        // 1. 通过控制器清理门实体（替换原有的直接清理逻辑）  
-        CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;    
-        if(pController)  
-        {  
-            // 使用控制器的门实体管理来清理  
-            pController->RemoveDoorForBlock(m_pTargetBlock);  
-        }  
-  
-        // 2. 清理轮廓和组    
-        if(pController)    
-        {    
-            pController->ClearBlockOutline(m_pTargetBlock);    
-            pController->SetBlockGroupsDirty();    
-        }    
-  
-        // 3. 最后标记方块为销毁    
-        m_pTargetBlock->Reset();    
-  
-        // 4. 调用拆除回调    
-        if(pController)    
-        {    
-            pController->OnBuilderBlockDemolished(m_OwnerId, BlockPos);    
-        }    
-  
-        // 5. 重置目标方块指针    
-        m_pTargetBlock = nullptr;    
-          
-        // 6. 保险措施：用AIR填充当前位置的碰撞  
-        GameServer()->Collision()->SetDoorCollisionAt(m_Pos.x, m_Pos.y, TILE_AIR, 0, 0);  
+    {
+        // 队伍隔离：不能拆除其他队伍方块
+        CGameControllerBuilder* pCtrlCheck = (CGameControllerBuilder*)GameServer()->m_pController;
+        if(pCtrlCheck && !pCtrlCheck->IsBlockVisibleTo(m_pTargetBlock->GetOwnerId(), m_OwnerId))
+            return;
+
+        vec2 BlockPos = m_pTargetBlock->GetPos();
+
+        CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+        bool bShouldDestroy = pController ? pController->ShouldDestroyBlockOnDemolish() : true;
+
+        if(pController && bShouldDestroy)
+        {
+            pController->RemoveDoorForBlock(m_pTargetBlock);
+            pController->ClearBlockOutline(m_pTargetBlock);
+            pController->SetBlockGroupsDirty();
+        }
+
+        if(bShouldDestroy)
+            m_pTargetBlock->Reset();
+
+        if(pController)
+            pController->OnBuilderBlockDemolished(m_OwnerId, BlockPos);
+
+        m_pTargetBlock = nullptr;
+
+        if(bShouldDestroy)
+            GameServer()->Collision()->SetDoorCollisionAt(m_Pos.x, m_Pos.y, TILE_AIR, 0, 0);
     }    
 }
   
@@ -106,8 +102,12 @@ CBuilderBlock* CDemolishPreview::FindBlockAtPosition(vec2 Pos)
     if(pController)
     {
         CBuilderBlock* pBlock = pController->GetBlockAtPos(Pos);
-        if(pBlock && pBlock->IsPlaced())
+        if(pBlock && pBlock->IsPlaced() && pController->IsBlockVisibleTo(pBlock->GetOwnerId(), m_OwnerId))
+        {
+            if(!pController->CanDemolishBlockAt(Pos, m_OwnerId))
+                return nullptr;
             return pBlock;
+        }
     }
 
     return nullptr;

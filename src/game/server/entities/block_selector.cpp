@@ -11,7 +11,8 @@ const BlockTypeRenderConfig CBlockSelector::s_BlockConfigs[] = {
     // BlockType 1: 示例新方块类型  
     {LASERTYPE_FREEZE, 0xFF0000, 0xFFFF00, 1.5f, 1.2f, "FREEZE"}, 
     // BlockType 2: HOOK方块  
-    {LASERTYPE_SHOTGUN, 0x00FF00, 0x00FFFF, 1.0f, 1.0f, "HOOK"}, 
+    {LASERTYPE_SHOTGUN, 0x00FF00, 0x00FFFF, 1.0f, 1.0f, "HOOK"},
+    {LASERTYPE_RIFLE, 0xFFFF00, 0xFFFFFF, 1.0f, 1.0f, "SPEEDUP"},
 };  
   
 const int CBlockSelector::s_NumBlockTypes = sizeof(s_BlockConfigs) / sizeof(s_BlockConfigs[0]);
@@ -115,7 +116,10 @@ void CBlockSelector::Snap(int SnappingClient)
     if(SnappingClient != m_OwnerId)  
         return;  
       
-    DrawRotatingCube(SnappingClient);  
+    if(m_BlockType == 3)
+    	DrawRotatingArrow(SnappingClient);
+    else
+    	DrawRotatingCube(SnappingClient);
 }  
   
 void CBlockSelector::DrawRotatingCube(int SnappingClient)  
@@ -208,6 +212,40 @@ void CBlockSelector::DrawRotatingCube(int SnappingClient)
             m_IsHovered ? config.hoverColor : config.normalColor  // 使用配置的颜色  
         );  
     }  
+}
+void CBlockSelector::DrawRotatingArrow(int SnappingClient)
+{
+	if(m_BlockType < 0 || m_BlockType >= s_NumBlockTypes)
+		return;
+	const BlockTypeRenderConfig& config = s_BlockConfigs[m_BlockType];
+	float ArrowLen = 20.0f * m_Scale;
+	float HalfWing = 14.0f * m_Scale;
+	vec2 Dir = direction(m_RotationAngle);
+	vec2 Perp = vec2(-Dir.y, Dir.x);
+
+	// 三道激光共享顶点，张角~70度
+	vec2 Vertex = m_Pos + Dir * (14.0f * m_Scale);
+	vec2 LeftWing = m_Pos + Perp * (12.0f * m_Scale);
+	vec2 RightWing = m_Pos - Perp * (12.0f * m_Scale);
+	vec2 Back = m_Pos - Dir * (18.0f * m_Scale);
+
+	while(m_LaserIds.size() < 3)
+		m_LaserIds.push_back(Server()->SnapNewId());
+
+	int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
+
+	GameServer()->SnapLaserObject(
+		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
+		m_LaserIds[0], Vertex, LeftWing, Server()->Tick(), -1,
+		config.laserType, 0, m_IsHovered ? config.hoverColor : config.normalColor);
+	GameServer()->SnapLaserObject(
+		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
+		m_LaserIds[1], Vertex, RightWing, Server()->Tick(), -1,
+		config.laserType, 0, m_IsHovered ? config.hoverColor : config.normalColor);
+	GameServer()->SnapLaserObject(
+		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
+		m_LaserIds[2], Vertex, Back, Server()->Tick(), -1,
+		config.laserType, 0, m_IsHovered ? config.hoverColor : config.normalColor);
 }
 
 void CBlockSelector::OnPreviewUpdate(vec2 MousePos)  
