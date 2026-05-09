@@ -91,7 +91,7 @@ private:
     // 内部绘制函数
     void DrawPlacedBlockLasers(int SnappingClient);
 	void DrawSpeedupArrows(int SnappingClient);
-    void DrawCustomOutline(int SnappingClient);
+    void DrawCustomOutline(int SnappingClient, const std::vector<std::pair<vec2, vec2>>& Edges);
 
 public:
     // 动态管理的激光ID，以适应任意数量的边

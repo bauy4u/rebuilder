@@ -67,7 +67,7 @@ void CDemolishPreview::OnPlaced()
     {
         // 队伍隔离：不能拆除其他队伍方块
         CGameControllerBuilder* pCtrlCheck = (CGameControllerBuilder*)GameServer()->m_pController;
-        if(pCtrlCheck && !pCtrlCheck->IsBlockVisibleTo(m_pTargetBlock->GetOwnerId(), m_OwnerId))
+        if(pCtrlCheck && !pCtrlCheck->IsBlockVisibleToSnap(m_OwnerId, m_pTargetBlock->GetPos(), m_pTargetBlock->GetOwnerId()))
             return;
 
         vec2 BlockPos = m_pTargetBlock->GetPos();
@@ -102,7 +102,7 @@ CBuilderBlock* CDemolishPreview::FindBlockAtPosition(vec2 Pos)
     if(pController)
     {
         CBuilderBlock* pBlock = pController->GetBlockAtPos(Pos);
-        if(pBlock && pBlock->IsPlaced() && pController->IsBlockVisibleTo(pBlock->GetOwnerId(), m_OwnerId))
+        if(pBlock && pBlock->IsPlaced() && pController->IsBlockVisibleToSnap(m_OwnerId, Pos, pBlock->GetOwnerId()))
         {
             if(!pController->CanDemolishBlockAt(Pos, m_OwnerId))
                 return nullptr;

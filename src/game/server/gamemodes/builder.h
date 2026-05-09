@@ -27,7 +27,7 @@ enum ESelectionStage
 
 class CGameControllerBuilder : public CGameControllerDDRace  
 {  
-private:  
+protected:  
     // 跟踪每个玩家的当前武器状态  
     int m_aPlayerLastWeapon[MAX_CLIENTS];  
     bool m_aPlayerInBuildMode[MAX_CLIENTS];  
@@ -48,7 +48,7 @@ private:
     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
     const char* GetBlockTypeName(int BlockType);  
     const char* GetBlockTypeDescription(int BlockType);  
-    void HandlePlayerBroadcast(int ClientId);  
+    virtual void HandlePlayerBroadcast(int ClientId);  
     bool IsPlayerHoveringBlockSelector(int ClientId);
     int GetHoveredBlockType(int ClientId);
       
@@ -109,8 +109,10 @@ public:
     void CreateBuilderBlockPreview(int ClientId);  
     void ClearPlayerPreviewEntities(int ClientId);  
     void OnPreviewEntityDestroyed(int ClientId, class CPreviewableEntity *pEntity);  
+	virtual bool AreBuildToolsEnabled(int ClientId) const { return true; }
+	virtual bool AllowBlockSelection(int ClientId) const { return true; }
 
-    virtual void OnBuilderBlockPlaced(int ClientId, vec2 Pos);
+    virtual bool OnBuilderBlockPlaced(int ClientId, vec2 Pos, class CBuilderBlock* pBlock);
 
     // 拆除模式管理方法  
     void EnterDemolishMode(int ClientId);  
@@ -125,7 +127,9 @@ public:
 
 	virtual bool IsBlockVisibleTo(int BlockOwnerId, int SnappingClient);
 	virtual bool IsBlockVisibleToSnap(int SnappingClient, vec2 Pos, int BlockOwnerId) { return IsBlockVisibleTo(BlockOwnerId, SnappingClient); }
+	virtual bool GetBlockRenderForSnap(CBuilderBlock *pBlock, int SnappingClient, std::vector<std::pair<vec2, vec2>> &OutEdges, bool &OutDrawIndividual);
 	virtual bool CanPlaceBlockAt(vec2 Pos, int ClientId) const { return true; }
+	virtual bool CanOverrideExistingBlock(vec2 GridPos, int ClientId) { return false; }
 	virtual bool ShouldDestroyBlockOnDemolish() { return true; }
 	virtual bool CanDemolishBlockAt(vec2 Pos, int ClientId) { return true; }
     void HandleF3Input(int ClientId);  
@@ -141,8 +145,9 @@ public:
 	void ClearPlayerBlocks(int ClientId);
 	void DecrementPlayerBlockCount(int ClientId) { if(ClientId >= 0 && ClientId < MAX_CLIENTS && m_aPlayerBlockCount[ClientId] > 0) m_aPlayerBlockCount[ClientId]--; }
 	void IncrementPlayerBlockCount(int ClientId) { if(ClientId >= 0 && ClientId < MAX_CLIENTS) m_aPlayerBlockCount[ClientId]++; }
-	bool CanPlayerPlaceBlock(int ClientId) const { return GetPlayerBlockCount(ClientId) < MAX_BLOCKS_PER_PLAYER; }
+    bool CanPlayerPlaceBlock(int ClientId) const { return GetPlayerBlockCount(ClientId) < MAX_BLOCKS_PER_PLAYER; }
 	int GetPlayerBlockCount(int ClientId) const { return (ClientId >= 0 && ClientId < MAX_CLIENTS) ? m_aPlayerBlockCount[ClientId] : 0; }
+	void ForceDisableBuildTools(int ClientId);
     int GetPlayerSelectionExitTick(int ClientId) const   
     {   
         if(ClientId < 0 || ClientId >= MAX_CLIENTS) return 0;  

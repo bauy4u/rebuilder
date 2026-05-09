@@ -215,6 +215,12 @@ void CGameControllerBuilder::Tick()
         CCharacter *pChr = pPlayer->GetCharacter();  
         if(!pChr)  
             continue;  
+        if(!AreBuildToolsEnabled(i))
+        {
+        	ForceDisableBuildTools(i);
+        	m_aPlayerLastWeapon[i] = pChr->GetActiveWeapon();
+        	continue;
+        }
         int Stage = m_aPlayerSelectionStage[i];
         if(Stage != SELECTSTAGE_NONE)
         {
@@ -337,6 +343,8 @@ void CGameControllerBuilder::EnterBuildMode(int ClientId)
 {  
     if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
         return;  
+    if(!AreBuildToolsEnabled(ClientId))
+        return;
           
     m_aPlayerInBuildMode[ClientId] = true;  
       
@@ -449,20 +457,17 @@ void CGameControllerBuilder::OnPreviewEntityDestroyed(int ClientId, CPreviewable
     );  
 }
 
-void CGameControllerBuilder::OnBuilderBlockPlaced(int ClientId, vec2 Pos)
+bool CGameControllerBuilder::OnBuilderBlockPlaced(int ClientId, vec2 Pos, CBuilderBlock* pNewBlock)
 {
     dbg_msg("builder", "OnBuilderBlockPlaced called for client %d at %f,%f", ClientId, Pos.x, Pos.y);
 
 	IncrementPlayerBlockCount(ClientId);
 
-    // 通过网格索引 O(1) 找到新放置的方块
-    CBuilderBlock* pNewBlock = GetBlockAtPos(Pos);
-
     if(pNewBlock && pNewBlock->HasCollision())
     {
         CreateDoorForBlock(pNewBlock);
-    }  
-      
+    }
+
 	    // 标记新方块及其邻居为脏方块（SPEEDUP箭头不参与合并）
 	    if(pNewBlock && pNewBlock->GetBlockType() != 3)
 	    {
@@ -472,17 +477,19 @@ void CGameControllerBuilder::OnBuilderBlockPlaced(int ClientId, vec2 Pos)
 	            MarkBlockGroupDirty(Adj.Blocks[i]);
 	        m_bBlockGroupsDirty = true;
 	    }
-	    
-    m_aPlayerLastPlacePos[ClientId] = Pos;    
-        
-    // 简单地清空预览列表    
-    m_vpPlayerPreviewEntities[ClientId].clear();    
-        
-    // 立即创建新的预览实体，移除延迟机制    
-    if(IsInBuildMode(ClientId))    
-    {    
-        CreateBuilderBlockPreview(ClientId);    
-    }    
+
+    m_aPlayerLastPlacePos[ClientId] = Pos;
+
+    // 简单地清空预览列表
+    m_vpPlayerPreviewEntities[ClientId].clear();
+
+    // 立即创建新的预览实体，移除延迟机制
+    if(IsInBuildMode(ClientId))
+    {
+        CreateBuilderBlockPreview(ClientId);
+    }
+
+    return true;
 }
 
 
@@ -808,6 +815,8 @@ void CGameControllerBuilder::EnterDemolishMode(int ClientId)
 {  
     if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
         return;  
+    if(!AreBuildToolsEnabled(ClientId))
+        return;
           
     m_aPlayerInDemolishMode[ClientId] = true;  
       
@@ -918,6 +927,8 @@ void CGameControllerBuilder::OnBuilderBlockDemolished(int ClientId, vec2 Pos)
 	}
 void CGameControllerBuilder::HandleF3Input(int ClientId)
 {
+    if(!AllowBlockSelection(ClientId))
+        return;
     if(m_aPlayerSelectionStage[ClientId] != SELECTSTAGE_NONE)
     {
         ExitSelectionMode(ClientId);
@@ -1560,6 +1571,31 @@ bool CGameControllerBuilder::IsBlockVisibleTo(int BlockOwnerId, int SnappingClie
 	if(SnapTeam == TEAM_SUPER)
 		return true;
 	return OwnerTeam == SnapTeam;
+}
+
+void CGameControllerBuilder::ForceDisableBuildTools(int ClientId)
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return;
+
+	m_aPlayerInBuildMode[ClientId] = false;
+	m_aPlayerInDemolishMode[ClientId] = false;
+	m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
+	m_aPlayerBroadcastTick[ClientId] = Server()->Tick();
+	ClearPlayerPreviewEntities(ClientId);
+}
+
+bool CGameControllerBuilder::GetBlockRenderForSnap(CBuilderBlock *pBlock, int SnappingClient, std::vector<std::pair<vec2, vec2>> &OutEdges, bool &OutDrawIndividual)
+{
+	OutEdges.clear();
+	OutDrawIndividual = false;
+
+	auto it = m_BlockOutlines.find(pBlock);
+	if(it == m_BlockOutlines.end() || it->second.empty())
+		return false;
+
+	OutEdges = it->second;
+	return true;
 }
 
 void CGameControllerBuilder::CleanupOrphanedDoors()  

@@ -119,13 +119,32 @@ void CBuilderBlock::Snap(int SnappingClient)
     if(NetworkClipped(SnappingClient))
         return;
 
-        // 队伍隔离：不同队伍不可见
-        CGameControllerBuilder* pCtrl = (CGameControllerBuilder*)GameServer()->m_pController;
-        if(pCtrl && !pCtrl->IsBlockVisibleToSnap(SnappingClient, m_Pos, m_OwnerId))
-        	return;
+    CGameControllerBuilder* pCtrl = (CGameControllerBuilder*)GameServer()->m_pController;
 
     if(m_State == STATE_PLACED)
     {
+        // 队伍隔离只作用于已放置方块；预览必须始终能让 owner 看见。
+        if(pCtrl && !pCtrl->IsBlockVisibleToSnap(SnappingClient, m_Pos, m_OwnerId))
+        	return;
+
+        std::vector<std::pair<vec2, vec2>> SnapEdges;
+        bool DrawIndividual = false;
+        if(pCtrl && pCtrl->GetBlockRenderForSnap(this, SnappingClient, SnapEdges, DrawIndividual))
+        {
+            if(DrawIndividual)
+            {
+                if(m_BlockType == 3)
+                    DrawSpeedupArrows(SnappingClient);
+                else
+                    DrawPlacedBlockLasers(SnappingClient);
+            }
+            else if(!SnapEdges.empty())
+            {
+                DrawCustomOutline(SnappingClient, SnapEdges);
+            }
+            return;
+        }
+
         switch(m_RenderState)
         {
         case RENDER_INDIVIDUAL:
@@ -136,7 +155,6 @@ void CBuilderBlock::Snap(int SnappingClient)
             break;
         case RENDER_AS_LEADER:
             // 调用新的轮廓绘制函数，而不是 DrawMergedBlocks
-            DrawCustomOutline(SnappingClient);
             break;
         case RENDER_AS_MEMBER:
             // 作为成员，不渲染
@@ -180,7 +198,8 @@ bool CBuilderBlock::CanPlaceAt(vec2 Pos)
     if(pController)
     {
         CBuilderBlock* pExisting = pController->GetBlockAtPos(GridPos);
-        if(pExisting && pExisting != this && pExisting->IsPlaced())
+        if(pExisting && pExisting != this && pExisting->IsPlaced() && !pExisting->IsMarkedForDestroy()
+            && !pController->CanOverrideExistingBlock(GridPos, m_OwnerId))
             return false;
 
         // Controller-level placement restriction (e.g. Breaking: only on freeze tiles)
@@ -206,8 +225,8 @@ void CBuilderBlock::OnPlaced()
     CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
     if(pController)
     {
-        pController->RegisterBlock(this);
-        pController->OnBuilderBlockPlaced(m_OwnerId, m_Pos);
+        if(pController->OnBuilderBlockPlaced(m_OwnerId, m_Pos, this))
+            pController->RegisterBlock(this);
     }          
 }
   
@@ -304,9 +323,9 @@ void CBuilderBlock::DrawPlacedBlockLasers(int SnappingClient)
     int laserType = config ? config->laserType : LASERTYPE_DOOR;
     int color = config ? config->color : 0;
 
-    // LaserIds已在SetStateIndividual中预分配
-    if(m_LaserIds.size() < 4)
-        return;  
+    // 按客户端轮廓逻辑可能会让全局 member 临时独立渲染，按需补齐ID
+    while(m_LaserIds.size() < 4)
+        m_LaserIds.push_back(Server()->SnapNewId());
   
     vec2 HalfSize = m_PreviewSize * 0.5f;  
     vec2 Corners[4] = {  
@@ -447,22 +466,14 @@ void CBuilderBlock::SetStateAsLeader(const std::vector<std::pair<vec2, vec2>>& E
         m_LaserIds.pop_back();
     }
 }
-void CBuilderBlock::DrawCustomOutline(int SnappingClient)    
+void CBuilderBlock::DrawCustomOutline(int SnappingClient, const std::vector<std::pair<vec2, vec2>>& edges)
 {    
-    CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;    
-    if(!pController)    
-        return;    
-            
-    const auto& outlines = pController->GetBlockOutlines();    
-    auto it = outlines.find(this);    
-    if(it == outlines.end() || it->second.empty())    
-        return;    
-        
-    const auto& edges = it->second;
+    if(edges.empty())
+        return;
 
-    // LaserIds已在SetStateAsLeader中预分配
-    if(m_LaserIds.size() < edges.size())
-        return;    
+    // 不同队伍可能需要不同轮廓边数，按需扩容
+    while(m_LaserIds.size() < edges.size())
+        m_LaserIds.push_back(Server()->SnapNewId());
     
     int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);    
   
