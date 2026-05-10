@@ -489,7 +489,14 @@ bool CPhysicalBlock::ResolveCharacterOutlineContacts(vec2 PrevCharPos, vec2 *pCh
 			const vec2 WallVelocity = VelocityAt(ContactPoint);
 			const float RelativeNormalVelocity = dot(*pCharVel - WallVelocity, Normal);
 			if(RelativeNormalVelocity < 0.0f)
+			{
+				if(absolute(Normal.x) > absolute(Normal.y) * 1.25f)
+				{
+					const float Impulse = minimum(-RelativeNormalVelocity * 0.68f, 7.0f);
+					ApplyImpulse(-Normal * Impulse, ContactPoint);
+				}
 				*pCharVel -= Normal * RelativeNormalVelocity;
+			}
 
 			*pCharPos = NewPos;
 			Changed = true;
