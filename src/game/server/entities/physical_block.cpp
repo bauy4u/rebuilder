@@ -14,6 +14,7 @@
 
 static float Cross(vec2 A, vec2 B);
 static vec2 RotateVector(vec2 Local, float Angle);
+static vec2 ClosestPointOnSegment(vec2 Point, vec2 A, vec2 B, float *pT = nullptr);
 static bool IntersectSegments(vec2 A, vec2 B, vec2 C, vec2 D, float *pT);
 
 CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int BlockType) :
@@ -419,6 +420,88 @@ bool CPhysicalBlock::IntersectBodyOutline(vec2 From, vec2 To, vec2 *pOutBefore) 
 	return true;
 }
 
+bool CPhysicalBlock::ResolveCharacterOutlineContacts(vec2 PrevCharPos, vec2 *pCharPos, vec2 *pCharVel)
+{
+	if(!pCharPos || !pCharVel)
+		return false;
+
+	constexpr float ContactSkin = 0.75f;
+	constexpr float MaxCorrection = 72.0f;
+	const float Radius = CCharacterCore::PhysicalSize() * 0.5f + ContactSkin;
+	bool Changed = false;
+
+	for(int Iteration = 0; Iteration < 4; Iteration++)
+	{
+		bool IterationChanged = false;
+		for(const auto &Edge : m_vLocalOutlineEdges)
+		{
+			const vec2 PrevA = m_PrevPos + RotateLocal(Edge.first, m_PrevAngle);
+			const vec2 PrevB = m_PrevPos + RotateLocal(Edge.second, m_PrevAngle);
+			const vec2 A = m_Pos + RotateLocal(Edge.first);
+			const vec2 B = m_Pos + RotateLocal(Edge.second);
+			const vec2 EdgeVector = B - A;
+			const float EdgeLength = length(EdgeVector);
+			if(EdgeLength < 0.001f)
+				continue;
+
+			const vec2 Dir = EdgeVector / EdgeLength;
+			vec2 Normal(-Dir.y, Dir.x);
+			const vec2 PrevClosest = ClosestPointOnSegment(PrevCharPos, PrevA, PrevB);
+			vec2 PrevSide = PrevCharPos - PrevClosest;
+			if(length_squared(PrevSide) < 0.01f)
+			{
+				const vec2 CurrClosest = ClosestPointOnSegment(*pCharPos, A, B);
+				PrevSide = *pCharPos - CurrClosest;
+			}
+			if(length_squared(PrevSide) < 0.01f)
+				PrevSide = *pCharPos - m_Pos;
+			if(dot(Normal, PrevSide) < 0.0f)
+				Normal = -Normal;
+
+			const float EdgeT = dot(*pCharPos - A, Dir);
+			if(EdgeT < -Radius || EdgeT > EdgeLength + Radius)
+				continue;
+
+			const float SignedDistance = dot(*pCharPos - A, Normal);
+			if(SignedDistance >= Radius)
+				continue;
+			if(SignedDistance < -MaxCorrection)
+				continue;
+
+			const float Correction = minimum(Radius - SignedDistance, MaxCorrection);
+			vec2 NewPos = *pCharPos + Normal * Correction;
+			if(Collision()->TestBox(NewPos, CCharacterCore::PhysicalSizeVec2()))
+			{
+				const int Steps = std::clamp((int)(Correction / 3.0f) + 1, 1, 24);
+				NewPos = *pCharPos;
+				for(int Step = 1; Step <= Steps; Step++)
+				{
+					const vec2 Candidate = *pCharPos + Normal * (Correction * (float)Step / (float)Steps);
+					if(Collision()->TestBox(Candidate, CCharacterCore::PhysicalSizeVec2()))
+						break;
+					NewPos = Candidate;
+				}
+				if(distance(NewPos, *pCharPos) <= 0.01f)
+					continue;
+			}
+
+			const vec2 ContactPoint = A + Dir * std::clamp(EdgeT, 0.0f, EdgeLength);
+			const vec2 WallVelocity = VelocityAt(ContactPoint);
+			const float RelativeNormalVelocity = dot(*pCharVel - WallVelocity, Normal);
+			if(RelativeNormalVelocity < 0.0f)
+				*pCharVel -= Normal * RelativeNormalVelocity;
+
+			*pCharPos = NewPos;
+			Changed = true;
+			IterationChanged = true;
+		}
+		if(!IterationChanged)
+			break;
+	}
+
+	return Changed;
+}
+
 void CPhysicalBlock::Tick()
 {
 	m_PrevPos = m_Pos;
@@ -487,6 +570,18 @@ static bool IntersectSegments(vec2 A, vec2 B, vec2 C, vec2 D, float *pT)
 	if(pT)
 		*pT = T;
 	return true;
+}
+
+static vec2 ClosestPointOnSegment(vec2 Point, vec2 A, vec2 B, float *pT)
+{
+	const vec2 Segment = B - A;
+	const float SegmentLengthSquared = length_squared(Segment);
+	float T = 0.0f;
+	if(SegmentLengthSquared > 0.000001f)
+		T = std::clamp(dot(Point - A, Segment) / SegmentLengthSquared, 0.0f, 1.0f);
+	if(pT)
+		*pT = T;
+	return A + Segment * T;
 }
 
 static vec2 RotateVector(vec2 Local, float Angle)
@@ -974,8 +1069,16 @@ void CPhysicalBlock::ResolveCharacterCollisions()
 					}
 				}
 
+				vec2 CharVel = pChar->Core()->m_Vel;
+				const bool OutlineContactResolved = ResolveCharacterOutlineContacts(PrevCharPos, &CharPos, &CharVel);
+				if(OutlineContactResolved)
+				{
+					pChar->SetPosition(CharPos);
+					pChar->SetVelocity(CharVel);
+				}
+
 				vec2 BlockedPos;
-				if(HasPrevCharPos && distance(PrevCharPos, CharPos) > 0.1f && IntersectBodyOutline(PrevCharPos, CharPos, &BlockedPos) && !Collision()->TestBox(BlockedPos, CCharacterCore::PhysicalSizeVec2()))
+				if(!OutlineContactResolved && HasPrevCharPos && distance(PrevCharPos, CharPos) > 0.1f && IntersectBodyOutline(PrevCharPos, CharPos, &BlockedPos) && !Collision()->TestBox(BlockedPos, CCharacterCore::PhysicalSizeVec2()))
 				{
 					pChar->SetPosition(BlockedPos);
 					vec2 CharVel = pChar->Core()->m_Vel;

@@ -46,6 +46,7 @@ class CPhysicalBlock : public CEntity
 	vec2 ApplyBodyDeltaToPoint(vec2 PrevPoint, vec2 CurrentPoint) const;
 	vec2 ClampPointInsideBodyBounds(vec2 Pos) const;
 	bool IntersectBodyOutline(vec2 From, vec2 To, vec2 *pOutBefore) const;
+	bool ResolveCharacterOutlineContacts(vec2 PrevCharPos, vec2 *pCharPos, vec2 *pCharVel);
 	bool TestSingleObb(vec2 SelfPos, vec2 SelfSize, float SelfAngle, vec2 OtherPos, vec2 OtherSize, float OtherAngle, vec2 *pNormal, float *pDepth) const;
 	bool TestObb(vec2 OtherPos, vec2 OtherSize, float OtherAngle, vec2 *pNormal, float *pDepth, vec2 *pSelfHitPos = nullptr, vec2 *pOtherHitPos = nullptr) const;
 	void ApplyImpulse(vec2 Impulse, vec2 ContactPoint);
