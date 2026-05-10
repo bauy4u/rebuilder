@@ -93,6 +93,7 @@ public:
 	virtual void OnCharacterSpawn(class CCharacter *pChr);
 
 	virtual void HandleCharacterTiles(class CCharacter *pChr, int MapIndex);
+	virtual bool OnWeaponFire(class CCharacter *pChr, int Weapon, vec2 Direction, vec2 ProjStartPos) { return false; }
 	virtual void GetFinishMessage(int ClientId, float Time, char *pBuf, int BufSize);
 	virtual void SetArmorProgress(CCharacter *pCharacter, int Progress){};
 

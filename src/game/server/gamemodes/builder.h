@@ -43,6 +43,7 @@ protected:
 	int m_aPlayerPrevNextWeapon[MAX_CLIENTS];
 	int m_aPlayerPrevPrevWeapon[MAX_CLIENTS];
 	int m_aPlayerStageLaserIds[MAX_CLIENTS][3];
+	bool m_aPlayerPhysicalDebug[MAX_CLIENTS];
 	
 
     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
@@ -87,6 +88,7 @@ protected:
 
     // 分帧处理常量 (Phase 6)
     static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 2;
+    static constexpr int MAX_PHYSICAL_GROUP_BLOCKS = 32;
 
 
 
@@ -107,11 +109,12 @@ public:
     bool IsInBuildMode(int ClientId) const;  
       
     // 预览实体管理方法  
-    void CreateBuilderBlockPreview(int ClientId);  
-    void ClearPlayerPreviewEntities(int ClientId);  
-    void OnPreviewEntityDestroyed(int ClientId, class CPreviewableEntity *pEntity);  
+	void CreateBuilderBlockPreview(int ClientId);
+	void ClearPlayerPreviewEntities(int ClientId);
+	void OnPreviewEntityDestroyed(int ClientId, class CPreviewableEntity *pEntity);
 	virtual bool AreBuildToolsEnabled(int ClientId) const { return true; }
 	virtual bool AllowBlockSelection(int ClientId) const { return true; }
+	bool OnWeaponFire(class CCharacter *pChr, int Weapon, vec2 Direction, vec2 ProjStartPos) override;
 
     virtual bool OnBuilderBlockPlaced(int ClientId, vec2 Pos, class CBuilderBlock* pBlock);
 
@@ -149,6 +152,8 @@ public:
 	void IncrementPlayerBlockCount(int ClientId) { if(ClientId >= 0 && ClientId < MAX_CLIENTS) m_aPlayerBlockCount[ClientId]++; }
     bool CanPlayerPlaceBlock(int ClientId) const { return GetPlayerBlockCount(ClientId) < MAX_BLOCKS_PER_PLAYER; }
 	int GetPlayerBlockCount(int ClientId) const { return (ClientId >= 0 && ClientId < MAX_CLIENTS) ? m_aPlayerBlockCount[ClientId] : 0; }
+	bool IsPhysicalDebugEnabled(int ClientId) const { return ClientId >= 0 && ClientId < MAX_CLIENTS && m_aPlayerPhysicalDebug[ClientId]; }
+	bool TogglePhysicalDebug(int ClientId) { if(ClientId < 0 || ClientId >= MAX_CLIENTS) return false; m_aPlayerPhysicalDebug[ClientId] = !m_aPlayerPhysicalDebug[ClientId]; return m_aPlayerPhysicalDebug[ClientId]; }
 	void ForceDisableBuildTools(int ClientId);
     int GetPlayerSelectionExitTick(int ClientId) const   
     {   
@@ -166,6 +171,9 @@ public:
     void ApplyGroupRenderState(const std::set<CBuilderBlock*>& Group);
     void StoreBlockOutline(CBuilderBlock *pLeader, const std::vector<std::pair<vec2, vec2>> &Edges);
     bool IsOutlineBoundsClipped(CBuilderBlock *pLeader, int SnappingClient);
+    CBuilderBlock *IntersectActivatableBlock(int ClientId, vec2 From, vec2 To);
+    bool ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock);
+    bool IntersectSegmentBox(vec2 From, vec2 To, vec2 Center, vec2 Size, float *pOutFraction) const;
     // 新增：门实体管理方法
     void CreateDoorForBlock(CBuilderBlock* pBlock);
     void RemoveDoorForBlock(CBuilderBlock* pBlock);

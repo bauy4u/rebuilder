@@ -476,7 +476,11 @@ void CCharacter::FireWeapon()
 		return;
 
 	vec2 ProjStartPos = m_Pos + Direction * GetProximityRadius() * 0.75f;
+	const bool ControllerHandledFire = GameServer()->m_pController &&
+		GameServer()->m_pController->OnWeaponFire(this, m_Core.m_ActiveWeapon, Direction, ProjStartPos);
 
+	if(!ControllerHandledFire)
+	{
 	switch(m_Core.m_ActiveWeapon)
 	{
 	case WEAPON_HAMMER:
@@ -613,6 +617,7 @@ void CCharacter::FireWeapon()
 		GameServer()->CreateSound(m_Pos, SOUND_NINJA_FIRE, TeamMask()); // NOLINT(clang-analyzer-unix.Malloc)
 	}
 	break;
+	}
 	}
 
 	m_AttackTick = Server()->Tick();

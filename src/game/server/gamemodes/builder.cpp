@@ -7,12 +7,15 @@
 #include <game/server/entity.h>
 #include <game/server/gamecontext.h>  
 #include <game/server/player.h>  
+#include <game/generated/server_data.h>
 #include <game/version.h>  
 #include "../entities/builder_block.h"  
 #include "../entities/demolish_preview.h"
+#include "../entities/physical_block.h"
 #include <game/mapitems.h>
 #include "../entities/block_selector.h"
 #include <engine/shared/protocolglue.h>
+#include <algorithm>
 #include <vector>
 #include <queue> 
 #include <cmath>
@@ -31,6 +34,20 @@ static void ConRemain(IConsole::IResult *pResult, void *pUserData)
 	char aBuf[64];
 	str_format(aBuf, sizeof(aBuf), "Block remain: %s",
 		pController->m_aPlayerRemainBlocks[ClientId] ? "ON" : "OFF");
+	pGameServer->SendChatTarget(ClientId, aBuf);
+}
+
+static void ConPhysDebug(IConsole::IResult *pResult, void *pUserData)
+{
+	CGameContext *pGameServer = (CGameContext *)pUserData;
+	int ClientId = pResult->m_ClientId;
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return;
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)pGameServer->m_pController;
+	const bool Enabled = pController->TogglePhysicalDebug(ClientId);
+	char aBuf[64];
+	str_format(aBuf, sizeof(aBuf), "Physical debug: %s",
+		Enabled ? "ON" : "OFF");
 	pGameServer->SendChatTarget(ClientId, aBuf);
 }
 
@@ -70,6 +87,7 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) 
 		m_aPlayerPendingForce[i] = 128;
 		m_aPlayerPrevNextWeapon[i] = 0;
 		m_aPlayerPrevPrevWeapon[i] = 0;
+		m_aPlayerPhysicalDebug[i] = false;
 		for(int j = 0; j < 3; j++) m_aPlayerStageLaserIds[i][j] = -1;
 
     }  
@@ -80,6 +98,7 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) 
 
 	// 注册/remain命令
 	GameServer()->Console()->Register("remain", "", CFGFLAG_CHAT, ConRemain, GameServer(), "Keep your blocks after disconnect");  
+	GameServer()->Console()->Register("physdebug", "", CFGFLAG_CHAT, ConPhysDebug, GameServer(), "Toggle physical block debug rendering");  
 }  
   
 CGameControllerBuilder::~CGameControllerBuilder()  
@@ -464,6 +483,145 @@ void CGameControllerBuilder::OnPreviewEntityDestroyed(int ClientId, CPreviewable
         std::remove(playerEntities.begin(), playerEntities.end(), pEntity),  
         playerEntities.end()  
     );  
+}
+
+bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Direction, vec2 ProjStartPos)
+{
+	if(!pChr || !pChr->GetPlayer() || Weapon != WEAPON_LASER)
+		return false;
+
+	const int ClientId = pChr->GetPlayer()->GetCid();
+	const float LaserReach = pChr->Tuning()->m_LaserReach;
+	vec2 To = ProjStartPos + Direction * LaserReach;
+
+	vec2 CollisionPos;
+	vec2 BeforeCollisionPos;
+	if(GameServer()->Collision()->IntersectLineTeleWeapon(ProjStartPos, To, &CollisionPos, &BeforeCollisionPos))
+		To = BeforeCollisionPos;
+
+	CBuilderBlock *pBlock = IntersectActivatableBlock(ClientId, ProjStartPos, To);
+	if(pBlock && ActivatePhysicalBlock(ClientId, pBlock))
+	{
+		GameServer()->CreateHammerHit(pBlock->GetPos(), pChr->TeamMask());
+		GameServer()->SendChatTarget(ClientId, "已活化NOHOOK方块组");
+	}
+
+	GameServer()->CreateSound(pChr->GetPos(), SOUND_LASER_FIRE, pChr->TeamMask());
+	return true;
+}
+
+CBuilderBlock *CGameControllerBuilder::IntersectActivatableBlock(int ClientId, vec2 From, vec2 To)
+{
+	CBuilderBlock *pBestBlock = nullptr;
+	float BestFraction = 2.0f;
+
+	for(auto &Pair : m_BlockGrid)
+	{
+		CBuilderBlock *pBlock = Pair.second;
+		if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy())
+			continue;
+		if(pBlock->GetBlockType() != 0)
+			continue;
+		if(!IsBlockVisibleToSnap(ClientId, pBlock->GetPos(), pBlock->GetOwnerId()))
+			continue;
+
+		float Fraction = 0.0f;
+		if(IntersectSegmentBox(From, To, pBlock->GetPos(), vec2(32.0f, 32.0f), &Fraction) && Fraction < BestFraction)
+		{
+			BestFraction = Fraction;
+			pBestBlock = pBlock;
+		}
+	}
+
+	return pBestBlock;
+}
+
+bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock)
+{
+	if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || pBlock->GetBlockType() != 0)
+		return false;
+
+	std::set<CBuilderBlock *> Group = FindConnectedGroup(pBlock);
+	for(CBuilderBlock *pGroupBlock : Group)
+	{
+		if(!pGroupBlock || pGroupBlock->GetBlockType() != 0 || !IsBlockVisibleToSnap(ClientId, pGroupBlock->GetPos(), pGroupBlock->GetOwnerId()))
+			return false;
+	}
+	if((int)Group.size() > MAX_PHYSICAL_GROUP_BLOCKS)
+	{
+		char aBuf[96];
+		str_format(aBuf, sizeof(aBuf), "物理化方块组过大: %d/%d", (int)Group.size(), MAX_PHYSICAL_GROUP_BLOCKS);
+		GameServer()->SendChatTarget(ClientId, aBuf);
+		return false;
+	}
+
+	const vec2 Pos = pBlock->GetPos();
+	const int OwnerId = pBlock->GetOwnerId();
+	std::vector<vec2> vLocalCells;
+	vLocalCells.reserve(Group.size());
+	for(CBuilderBlock *pGroupBlock : Group)
+		vLocalCells.push_back(pGroupBlock->GetPos() - Pos);
+	new CPhysicalBlock(&GameServer()->m_World, Pos, OwnerId, pBlock->GetBlockType(), vLocalCells);
+
+	static const int dx[] = {0, 1, 0, -1};
+	static const int dy[] = {-1, 0, 1, 0};
+	std::set<CBuilderBlock *> DirtyNeighbors;
+	for(CBuilderBlock *pGroupBlock : Group)
+	{
+		const int gx = (int)pGroupBlock->GetPos().x / 32;
+		const int gy = (int)pGroupBlock->GetPos().y / 32;
+		for(int i = 0; i < 4; i++)
+		{
+			CBuilderBlock *pNeighbor = GetBlockAtGrid(gx + dx[i], gy + dy[i]);
+			if(pNeighbor && Group.find(pNeighbor) == Group.end() && pNeighbor->IsPlaced() && !pNeighbor->IsMarkedForDestroy())
+				DirtyNeighbors.insert(pNeighbor);
+		}
+	}
+
+	for(CBuilderBlock *pGroupBlock : Group)
+	{
+		RemoveDoorForBlock(pGroupBlock);
+		ClearBlockOutline(pGroupBlock);
+		UnregisterBlock(pGroupBlock);
+		pGroupBlock->Reset();
+	}
+	for(CBuilderBlock *pNeighbor : DirtyNeighbors)
+		MarkBlockGroupDirty(pNeighbor);
+	SetBlockGroupsDirty();
+
+	dbg_msg("builder", "Player %d activated physical block group (%d blocks) at %.1f %.1f", ClientId, (int)Group.size(), Pos.x, Pos.y);
+	return true;
+}
+
+bool CGameControllerBuilder::IntersectSegmentBox(vec2 From, vec2 To, vec2 Center, vec2 Size, float *pOutFraction) const
+{
+	const vec2 Min = Center - Size * 0.5f;
+	const vec2 Max = Center + Size * 0.5f;
+	const vec2 Delta = To - From;
+	float TMin = 0.0f;
+	float TMax = 1.0f;
+
+	auto ClipAxis = [&](float Start, float Dir, float AxisMin, float AxisMax) {
+		if(absolute(Dir) < 0.0001f)
+			return Start >= AxisMin && Start <= AxisMax;
+
+		float Ood = 1.0f / Dir;
+		float T1 = (AxisMin - Start) * Ood;
+		float T2 = (AxisMax - Start) * Ood;
+		if(T1 > T2)
+			std::swap(T1, T2);
+
+		TMin = maximum(TMin, T1);
+		TMax = minimum(TMax, T2);
+		return TMin <= TMax;
+	};
+
+	if(!ClipAxis(From.x, Delta.x, Min.x, Max.x) || !ClipAxis(From.y, Delta.y, Min.y, Max.y))
+		return false;
+
+	if(pOutFraction)
+		*pOutFraction = TMin;
+	return true;
 }
 
 bool CGameControllerBuilder::OnBuilderBlockPlaced(int ClientId, vec2 Pos, CBuilderBlock* pNewBlock)
@@ -1180,6 +1338,10 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
         }   
           
         // 根据玩家当前模式发送相应的广播消息  
+        else if(pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_LASER)
+        {
+            GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n活化模式:激光命中孤立NOHOOK方块使其物理化", ClientId);
+        }
         else if(IsInDemolishMode(ClientId))  
         {  
             GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n拆除模式:准心选中方块,左键开火拆除", ClientId);  

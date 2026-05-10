@@ -1,0 +1,1134 @@
+#include "physical_block.h"
+
+#include "builder_block.h"
+#include "character.h"
+
+#include <algorithm>
+#include <cmath>
+#include <game/gamecore.h>
+#include <game/generated/protocol.h>
+#include <game/mapitems.h>
+#include <game/server/gamecontext.h>
+#include <game/server/gamemodes/builder.h>
+#include <game/server/player.h>
+
+static float Cross(vec2 A, vec2 B);
+static vec2 RotateVector(vec2 Local, float Angle);
+static bool IntersectSegments(vec2 A, vec2 B, vec2 C, vec2 D, float *pT);
+
+CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int BlockType) :
+	CPhysicalBlock(pGameWorld, Pos, OwnerId, BlockType, std::vector<vec2>{vec2(0.0f, 0.0f)})
+{
+}
+
+CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int BlockType, const std::vector<vec2> &vLocalCells) :
+	CEntity(pGameWorld, CGameWorld::ENTTYPE_FLAG, Pos, 16),
+	m_Vel(0, 0),
+	m_Size(32, 32),
+	m_CollisionSize(28, 28),
+	m_PrevPos(Pos),
+	m_Angle(0.0f),
+	m_PrevAngle(0.0f),
+	m_AngularVel(0.0f),
+	m_OwnerId(OwnerId),
+	m_BlockType(BlockType),
+	m_Grounded(false),
+	m_BlockedLeft(false),
+	m_BlockedRight(false),
+	m_BlockedUp(false)
+{
+	InitializeShape(vLocalCells);
+	m_PrevPos = m_Pos;
+	m_PrevAngle = m_Angle;
+	EnsureLaserIds((int)m_vLocalOutlineEdges.size() + 2);
+	for(int i = 0; i < MAX_CLIENTS; i++)
+	{
+		m_aLastCharacterPos[i] = vec2(0.0f, 0.0f);
+		m_aHasLastCharacterPos[i] = false;
+	}
+
+	GameWorld()->InsertEntity(this);
+}
+
+CPhysicalBlock::~CPhysicalBlock()
+{
+	for(int Id : m_LaserIds)
+		Server()->SnapFreeId(Id);
+}
+
+void CPhysicalBlock::InitializeShape(const std::vector<vec2> &vLocalCells)
+{
+	m_vLocalCells.clear();
+	for(vec2 Cell : vLocalCells)
+	{
+		bool Duplicate = false;
+		for(vec2 Existing : m_vLocalCells)
+		{
+			if(Existing == Cell)
+			{
+				Duplicate = true;
+				break;
+			}
+		}
+		if(!Duplicate)
+			m_vLocalCells.push_back(Cell);
+	}
+	if(m_vLocalCells.empty())
+		m_vLocalCells.push_back(vec2(0.0f, 0.0f));
+
+	vec2 Min = m_vLocalCells[0] - vec2(16.0f, 16.0f);
+	vec2 Max = m_vLocalCells[0] + vec2(16.0f, 16.0f);
+	for(vec2 Cell : m_vLocalCells)
+	{
+		Min.x = minimum(Min.x, Cell.x - 16.0f);
+		Min.y = minimum(Min.y, Cell.y - 16.0f);
+		Max.x = maximum(Max.x, Cell.x + 16.0f);
+		Max.y = maximum(Max.y, Cell.y + 16.0f);
+	}
+
+	const vec2 Center = (Min + Max) * 0.5f;
+	for(vec2 &Cell : m_vLocalCells)
+		Cell -= Center;
+	m_Pos += Center;
+	m_Size = Max - Min;
+	m_CollisionSize = vec2(maximum(m_Size.x - 4.0f, 4.0f), maximum(m_Size.y - 4.0f, 4.0f));
+	BuildLocalOutlineEdges();
+}
+
+bool CPhysicalBlock::HasLocalCellAt(vec2 LocalCell) const
+{
+	for(vec2 Cell : m_vLocalCells)
+	{
+		if(absolute(Cell.x - LocalCell.x) < 0.1f && absolute(Cell.y - LocalCell.y) < 0.1f)
+			return true;
+	}
+	return false;
+}
+
+void CPhysicalBlock::BuildLocalOutlineEdges()
+{
+	std::vector<std::pair<vec2, vec2>> vRawEdges;
+	static const vec2 s_aDirs[4] = {
+		vec2(0.0f, -32.0f),
+		vec2(32.0f, 0.0f),
+		vec2(0.0f, 32.0f),
+		vec2(-32.0f, 0.0f)};
+	for(vec2 Cell : m_vLocalCells)
+	{
+		const vec2 TopLeft = Cell + vec2(-16.0f, -16.0f);
+		const vec2 TopRight = Cell + vec2(16.0f, -16.0f);
+		const vec2 BottomRight = Cell + vec2(16.0f, 16.0f);
+		const vec2 BottomLeft = Cell + vec2(-16.0f, 16.0f);
+		const std::pair<vec2, vec2> aEdges[4] = {
+			{TopLeft, TopRight},
+			{TopRight, BottomRight},
+			{BottomRight, BottomLeft},
+			{BottomLeft, TopLeft}};
+		for(int i = 0; i < 4; i++)
+		{
+			if(!HasLocalCellAt(Cell + s_aDirs[i]))
+				vRawEdges.push_back(aEdges[i]);
+		}
+	}
+
+	m_vLocalOutlineEdges.clear();
+	std::vector<bool> vUsed(vRawEdges.size(), false);
+	for(size_t i = 0; i < vRawEdges.size(); i++)
+	{
+		if(vUsed[i])
+			continue;
+		vUsed[i] = true;
+		vec2 A = vRawEdges[i].first;
+		vec2 B = vRawEdges[i].second;
+		const bool Horizontal = absolute(A.y - B.y) < 0.1f;
+		const float Line = Horizontal ? A.y : A.x;
+		float Min = Horizontal ? minimum(A.x, B.x) : minimum(A.y, B.y);
+		float Max = Horizontal ? maximum(A.x, B.x) : maximum(A.y, B.y);
+		bool Changed = true;
+		while(Changed)
+		{
+			Changed = false;
+			for(size_t j = 0; j < vRawEdges.size(); j++)
+			{
+				if(vUsed[j])
+					continue;
+				vec2 C = vRawEdges[j].first;
+				vec2 D = vRawEdges[j].second;
+				const bool OtherHorizontal = absolute(C.y - D.y) < 0.1f;
+				if(OtherHorizontal != Horizontal)
+					continue;
+				const float OtherLine = Horizontal ? C.y : C.x;
+				if(absolute(OtherLine - Line) > 0.1f)
+					continue;
+				const float OtherMin = Horizontal ? minimum(C.x, D.x) : minimum(C.y, D.y);
+				const float OtherMax = Horizontal ? maximum(C.x, D.x) : maximum(C.y, D.y);
+				if(OtherMin > Max + 0.1f || OtherMax < Min - 0.1f)
+					continue;
+				Min = minimum(Min, OtherMin);
+				Max = maximum(Max, OtherMax);
+				vUsed[j] = true;
+				Changed = true;
+			}
+		}
+		if(Horizontal)
+			m_vLocalOutlineEdges.push_back({vec2(Min, Line), vec2(Max, Line)});
+		else
+			m_vLocalOutlineEdges.push_back({vec2(Line, Min), vec2(Line, Max)});
+	}
+}
+
+void CPhysicalBlock::EnsureLaserIds(int Count)
+{
+	while((int)m_LaserIds.size() < Count)
+		m_LaserIds.push_back(Server()->SnapNewId());
+	while((int)m_LaserIds.size() > Count)
+	{
+		Server()->SnapFreeId(m_LaserIds.back());
+		m_LaserIds.pop_back();
+	}
+}
+
+vec2 CPhysicalBlock::RotateLocal(vec2 Local) const
+{
+	return RotateLocal(Local, m_Angle);
+}
+
+vec2 CPhysicalBlock::RotateLocal(vec2 Local, float Angle) const
+{
+	return RotateVector(Local, Angle);
+}
+
+void CPhysicalBlock::GetCorners(vec2 Pos, float Angle, vec2 Size, vec2 *pCorners) const
+{
+	const float S = std::sin(Angle);
+	const float C = std::cos(Angle);
+	const vec2 AxisX(C, S);
+	const vec2 AxisY(-S, C);
+	const vec2 Half = Size * 0.5f;
+	pCorners[0] = Pos - AxisX * Half.x - AxisY * Half.y;
+	pCorners[1] = Pos + AxisX * Half.x - AxisY * Half.y;
+	pCorners[2] = Pos + AxisX * Half.x + AxisY * Half.y;
+	pCorners[3] = Pos - AxisX * Half.x + AxisY * Half.y;
+}
+
+void CPhysicalBlock::GetCorners(vec2 *pCorners) const
+{
+	GetCorners(m_Pos, m_Angle, m_Size, pCorners);
+}
+
+bool CPhysicalBlock::SolidOrStaticAt(vec2 Pos)
+{
+	if(Collision()->CheckPoint(Pos))
+		return true;
+
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+	if(!pController)
+		return false;
+	CBuilderBlock *pBlock = pController->GetBlockAtGrid((int)floor(Pos.x / 32.0f), (int)floor(Pos.y / 32.0f));
+	if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
+		return false;
+	const int VisibilityClient = m_OwnerId >= 0 && m_OwnerId < MAX_CLIENTS ? m_OwnerId : SERVER_DEMO_CLIENT;
+	return pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient);
+}
+
+bool CPhysicalBlock::MapBlockedAt(vec2 Pos, float Angle)
+{
+	for(vec2 Cell : m_vLocalCells)
+	{
+		vec2 aCorners[4];
+		GetCorners(Pos + RotateLocal(Cell, Angle), Angle, vec2(26.0f, 26.0f), aCorners);
+		for(int i = 0; i < 4; i++)
+		{
+			const vec2 Mid = (aCorners[i] + aCorners[(i + 1) % 4]) * 0.5f;
+			if(SolidOrStaticAt(aCorners[i]) || SolidOrStaticAt(Mid))
+				return true;
+		}
+	}
+	return false;
+}
+
+void CPhysicalBlock::MoveBody(bool *pGrounded)
+{
+	if(pGrounded)
+		*pGrounded = false;
+
+	vec2 Pos = m_Pos;
+	vec2 Vel = m_Vel;
+	const float Distance = length(Vel);
+	const int Max = (int)Distance;
+	if(Distance > 0.00001f)
+	{
+		const float Fraction = 1.0f / (float)(Max + 1);
+		for(int i = 0; i <= Max; i++)
+		{
+			if(Vel == vec2(0, 0))
+				break;
+			const vec2 NewPos = Pos + Vel * Fraction;
+			if(NewPos == Pos)
+				break;
+			if(MapBlockedAt(NewPos, m_Angle))
+			{
+				bool Hit = false;
+				vec2 AxisPos = Pos;
+				if(!MapBlockedAt(vec2(NewPos.x, Pos.y), m_Angle))
+				{
+					AxisPos.x = NewPos.x;
+				}
+				else
+				{
+					Vel.x *= -0.28f;
+					Hit = true;
+				}
+				if(!MapBlockedAt(vec2(AxisPos.x, NewPos.y), m_Angle))
+				{
+					AxisPos.y = NewPos.y;
+				}
+				else
+				{
+					if(pGrounded && Vel.y > 0.0f)
+						*pGrounded = true;
+					Vel.y = 0.0f;
+					Hit = true;
+				}
+				if(!Hit)
+					Vel = vec2(0, 0);
+				Pos = AxisPos;
+			}
+			else
+			{
+				Pos = NewPos;
+			}
+		}
+	}
+
+	m_Pos = Pos;
+	m_Vel = Vel;
+}
+
+void CPhysicalBlock::ApplySupportTorque()
+{
+	std::vector<vec2> vSupports;
+	for(vec2 Cell : m_vLocalCells)
+	{
+		const vec2 BottomCenter = m_Pos + RotateLocal(Cell + vec2(0.0f, 17.0f));
+		const vec2 BottomLeft = m_Pos + RotateLocal(Cell + vec2(-12.0f, 17.0f));
+		const vec2 BottomRight = m_Pos + RotateLocal(Cell + vec2(12.0f, 17.0f));
+		if(SolidOrStaticAt(BottomCenter + vec2(0.0f, 2.0f)))
+			vSupports.push_back(BottomCenter);
+		if(SolidOrStaticAt(BottomLeft + vec2(0.0f, 2.0f)))
+			vSupports.push_back(BottomLeft);
+		if(SolidOrStaticAt(BottomRight + vec2(0.0f, 2.0f)))
+			vSupports.push_back(BottomRight);
+	}
+	if(vSupports.empty())
+		return;
+
+	vec2 SupportCenter(0.0f, 0.0f);
+	float MinX = vSupports[0].x;
+	float MaxX = vSupports[0].x;
+	for(vec2 Support : vSupports)
+	{
+		SupportCenter += Support;
+		MinX = minimum(MinX, Support.x);
+		MaxX = maximum(MaxX, Support.x);
+	}
+	SupportCenter /= (float)vSupports.size();
+	const float SupportSpan = MaxX - MinX;
+	const float Lever = m_Pos.x - SupportCenter.x;
+	if(absolute(Lever) < 6.0f || SupportSpan > m_Size.x * 0.45f)
+		return;
+
+	const float Torque = Cross(m_Pos - SupportCenter, vec2(0.0f, Tuning()->m_Gravity));
+	m_AngularVel += std::clamp(Torque * 0.0016f, -0.035f, 0.035f);
+}
+
+void CPhysicalBlock::UpdateMapContacts()
+{
+	m_Grounded = MapBlockedAt(m_Pos + vec2(0.0f, 1.0f), m_Angle);
+	m_BlockedLeft = MapBlockedAt(m_Pos + vec2(-1.0f, 0.0f), m_Angle);
+	m_BlockedRight = MapBlockedAt(m_Pos + vec2(1.0f, 0.0f), m_Angle);
+	m_BlockedUp = MapBlockedAt(m_Pos + vec2(0.0f, -1.0f), m_Angle);
+}
+
+bool CPhysicalBlock::FindCharacterSupport(CCharacter *pChar, vec2 *pContactPoint, vec2 *pSupportNormal)
+{
+	if(!pChar)
+		return false;
+
+	const vec2 CharPos = pChar->GetPos();
+	vec2 Normal;
+	float Depth = 0.0f;
+	vec2 SelfHitPos;
+	vec2 OtherHitPos;
+	if(!TestObb(CharPos + vec2(0.0f, 2.0f), CCharacterCore::PhysicalSizeVec2(), 0.0f, &Normal, &Depth, &SelfHitPos, &OtherHitPos))
+		return false;
+	if(Normal.y <= 0.45f || absolute(Normal.y) < absolute(Normal.x))
+		return false;
+
+	if(pContactPoint)
+		*pContactPoint = (SelfHitPos + CharPos) * 0.5f;
+	if(pSupportNormal)
+		*pSupportNormal = Normal;
+	return true;
+}
+
+bool CPhysicalBlock::IsPointInsideBodyBoundsAt(vec2 Pos, vec2 BodyPos, float BodyAngle) const
+{
+	const vec2 Local = RotateVector(Pos - BodyPos, -BodyAngle);
+	const vec2 Half = m_Size * 0.5f;
+	return Local.x > -Half.x + 10.0f && Local.x < Half.x - 10.0f &&
+	       Local.y > -Half.y + 10.0f && Local.y < Half.y - 10.0f;
+}
+
+bool CPhysicalBlock::IsPointInsideBodyBounds(vec2 Pos) const
+{
+	return IsPointInsideBodyBoundsAt(Pos, m_Pos, m_Angle);
+}
+
+vec2 CPhysicalBlock::ApplyBodyDeltaToPoint(vec2 PrevPoint, vec2 CurrentPoint) const
+{
+	const vec2 PrevLocal = RotateVector(PrevPoint - m_PrevPos, -m_PrevAngle);
+	const vec2 BodyMovedPrevPoint = m_Pos + RotateVector(PrevLocal, m_Angle);
+	return CurrentPoint + (BodyMovedPrevPoint - PrevPoint);
+}
+
+vec2 CPhysicalBlock::ClampPointInsideBodyBounds(vec2 Pos) const
+{
+	vec2 Local = RotateVector(Pos - m_Pos, -m_Angle);
+	const vec2 Half = m_Size * 0.5f;
+	Local.x = std::clamp(Local.x, -Half.x + 15.0f, Half.x - 15.0f);
+	Local.y = std::clamp(Local.y, -Half.y + 15.0f, Half.y - 15.0f);
+	return m_Pos + RotateLocal(Local);
+}
+
+bool CPhysicalBlock::IntersectBodyOutline(vec2 From, vec2 To, vec2 *pOutBefore) const
+{
+	float BestT = 2.0f;
+	for(const auto &Edge : m_vLocalOutlineEdges)
+	{
+		const vec2 A = m_Pos + RotateLocal(Edge.first);
+		const vec2 B = m_Pos + RotateLocal(Edge.second);
+		float T = 0.0f;
+		if(IntersectSegments(From, To, A, B, &T) && T < BestT)
+			BestT = T;
+	}
+	if(BestT > 1.0f)
+		return false;
+	if(pOutBefore)
+		*pOutBefore = From + (To - From) * maximum(0.0f, BestT - 0.03f);
+	return true;
+}
+
+void CPhysicalBlock::Tick()
+{
+	m_PrevPos = m_Pos;
+	m_PrevAngle = m_Angle;
+
+	m_Vel.y += Tuning()->m_Gravity;
+	ApplyMapSpeedups();
+	ApplyBuilderSpeedups();
+	m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
+	m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
+
+	bool Grounded = false;
+	MoveBody(&Grounded);
+	const float NewAngle = m_Angle + m_AngularVel;
+	if(!MapBlockedAt(m_Pos, NewAngle))
+	{
+		m_Angle = NewAngle;
+	}
+	else
+	{
+		m_AngularVel *= 0.18f;
+	}
+	UpdateMapContacts();
+	if(Grounded || m_Grounded)
+	{
+		ApplySupportTorque();
+		m_Vel.x *= 0.94f;
+		m_AngularVel *= 0.96f;
+		if(absolute(m_AngularVel) < 0.015f)
+			StabilizeRotation(0.035f);
+	}
+	else
+	{
+		m_AngularVel *= 0.985f;
+		if(m_BlockedLeft || m_BlockedRight || m_BlockedUp)
+			StabilizeRotation(0.045f);
+	}
+	m_AngularVel = std::clamp(m_AngularVel, -0.25f, 0.25f);
+
+	if(GameLayerClipped(m_Pos))
+		Reset();
+}
+
+void CPhysicalBlock::TickDeferred()
+{
+	ResolvePhysicalBlockCollisions();
+	ResolveCharacterCollisions();
+}
+
+static float Cross(vec2 A, vec2 B)
+{
+	return A.x * B.y - A.y * B.x;
+}
+
+static bool IntersectSegments(vec2 A, vec2 B, vec2 C, vec2 D, float *pT)
+{
+	const vec2 R = B - A;
+	const vec2 S = D - C;
+	const float Den = Cross(R, S);
+	if(absolute(Den) < 0.0001f)
+		return false;
+	const float T = Cross(C - A, S) / Den;
+	const float U = Cross(C - A, R) / Den;
+	if(T < 0.0f || T > 1.0f || U < 0.0f || U > 1.0f)
+		return false;
+	if(pT)
+		*pT = T;
+	return true;
+}
+
+static vec2 RotateVector(vec2 Local, float Angle)
+{
+	const float S = std::sin(Angle);
+	const float C = std::cos(Angle);
+	return vec2(Local.x * C - Local.y * S, Local.x * S + Local.y * C);
+}
+
+static float NormalizeRadians(float Angle)
+{
+	constexpr float TwoPi = 6.28318530718f;
+	while(Angle > 3.14159265359f)
+		Angle -= TwoPi;
+	while(Angle < -3.14159265359f)
+		Angle += TwoPi;
+	return Angle;
+}
+
+static void ProjectCorners(const vec2 *pCorners, vec2 Axis, float *pMin, float *pMax)
+{
+	*pMin = dot(pCorners[0], Axis);
+	*pMax = *pMin;
+	for(int i = 1; i < 4; i++)
+	{
+		const float Projection = dot(pCorners[i], Axis);
+		*pMin = minimum(*pMin, Projection);
+		*pMax = maximum(*pMax, Projection);
+	}
+}
+
+bool CPhysicalBlock::TestSingleObb(vec2 SelfPos, vec2 SelfSize, float SelfAngle, vec2 OtherPos, vec2 OtherSize, float OtherAngle, vec2 *pNormal, float *pDepth) const
+{
+	vec2 aSelfCorners[4];
+	vec2 aOtherCorners[4];
+	GetCorners(SelfPos, SelfAngle, SelfSize, aSelfCorners);
+	GetCorners(OtherPos, OtherAngle, OtherSize, aOtherCorners);
+
+	const vec2 aAxes[4] = {
+		normalize(aSelfCorners[1] - aSelfCorners[0]),
+		normalize(aSelfCorners[3] - aSelfCorners[0]),
+		normalize(aOtherCorners[1] - aOtherCorners[0]),
+		normalize(aOtherCorners[3] - aOtherCorners[0])};
+
+	float BestDepth = 1000000.0f;
+	vec2 BestNormal(0.0f, -1.0f);
+	for(const vec2 Axis : aAxes)
+	{
+		float SelfMin, SelfMax, OtherMin, OtherMax;
+		ProjectCorners(aSelfCorners, Axis, &SelfMin, &SelfMax);
+		ProjectCorners(aOtherCorners, Axis, &OtherMin, &OtherMax);
+		const float Overlap = minimum(SelfMax, OtherMax) - maximum(SelfMin, OtherMin);
+		if(Overlap <= 0.0f)
+			return false;
+		if(Overlap < BestDepth)
+		{
+			BestDepth = Overlap;
+			BestNormal = Axis;
+		}
+	}
+
+	if(dot(SelfPos - OtherPos, BestNormal) < 0.0f)
+		BestNormal = -BestNormal;
+
+	*pNormal = BestNormal;
+	*pDepth = BestDepth;
+	return true;
+}
+
+bool CPhysicalBlock::TestObb(vec2 OtherPos, vec2 OtherSize, float OtherAngle, vec2 *pNormal, float *pDepth, vec2 *pSelfHitPos, vec2 *pOtherHitPos) const
+{
+	bool Hit = false;
+	float BestDepth = 1000000.0f;
+	vec2 BestNormal(0.0f, -1.0f);
+	vec2 BestSelfPos = m_Pos;
+	for(vec2 Cell : m_vLocalCells)
+	{
+		const vec2 SelfPos = m_Pos + RotateLocal(Cell);
+		vec2 Normal;
+		float Depth = 0.0f;
+		if(!TestSingleObb(SelfPos, vec2(32.0f, 32.0f), m_Angle, OtherPos, OtherSize, OtherAngle, &Normal, &Depth))
+			continue;
+		if(Depth < BestDepth)
+		{
+			Hit = true;
+			BestDepth = Depth;
+			BestNormal = Normal;
+			BestSelfPos = SelfPos;
+		}
+	}
+	if(!Hit)
+		return false;
+	*pNormal = BestNormal;
+	*pDepth = BestDepth;
+	if(pSelfHitPos)
+		*pSelfHitPos = BestSelfPos;
+	if(pOtherHitPos)
+		*pOtherHitPos = OtherPos;
+	return true;
+}
+
+void CPhysicalBlock::ApplyImpulse(vec2 Impulse, vec2 ContactPoint)
+{
+	m_Vel += Impulse;
+	const float InvInertia = 12.0f / (m_Size.x * m_Size.x + m_Size.y * m_Size.y);
+	m_AngularVel += Cross(ContactPoint - m_Pos, Impulse) * InvInertia * 0.35f;
+	m_AngularVel = std::clamp(m_AngularVel, -0.25f, 0.25f);
+}
+
+void CPhysicalBlock::ApplySpeedup(vec2 Direction, float Force, int MaxSpeed, int Type)
+{
+	if(Force <= 0.0f || length_squared(Direction) <= 0.000001f)
+		return;
+
+	Direction = normalize(Direction);
+	if(Type == TILE_SPEED_BOOST_OLD && Force >= 255.0f && MaxSpeed > 0)
+	{
+		m_Vel = Direction * (MaxSpeed / 5.0f);
+		return;
+	}
+
+	if(MaxSpeed > 0)
+	{
+		const float TargetSpeed = maximum(MaxSpeed / 5.0f, 1.0f);
+		const float CurrentDirectionalSpeed = dot(Direction, m_Vel);
+		const float SpeedLeft = TargetSpeed - CurrentDirectionalSpeed;
+		if(SpeedLeft <= 0.0f)
+			return;
+		m_Vel += Direction * minimum(Force, SpeedLeft);
+	}
+	else
+	{
+		m_Vel += Direction * Force;
+	}
+}
+
+void CPhysicalBlock::ApplyMapSpeedups()
+{
+	std::vector<int> vHandledIndices;
+	for(vec2 Cell : m_vLocalCells)
+	{
+		vec2 aSamplePoints[9];
+		GetCorners(m_Pos + RotateLocal(Cell), m_Angle, vec2(28.0f, 28.0f), aSamplePoints);
+		for(int i = 0; i < 4; i++)
+			aSamplePoints[4 + i] = (aSamplePoints[i] + aSamplePoints[(i + 1) % 4]) * 0.5f;
+		aSamplePoints[8] = m_Pos + RotateLocal(Cell);
+
+		for(const vec2 Sample : aSamplePoints)
+		{
+			const int Index = Collision()->GetPureMapIndex(Sample);
+			if(Index < 0 || !Collision()->IsSpeedup(Index))
+				continue;
+			if(std::find(vHandledIndices.begin(), vHandledIndices.end(), Index) != vHandledIndices.end())
+				continue;
+			vHandledIndices.push_back(Index);
+
+			vec2 Direction;
+			int Force = 0;
+			int MaxSpeed = 0;
+			int Type = 0;
+			Collision()->GetSpeedup(Index, &Direction, &Force, &MaxSpeed, &Type);
+			ApplySpeedup(Direction, (float)Force, MaxSpeed, Type);
+		}
+	}
+}
+
+void CPhysicalBlock::ApplyBuilderSpeedups()
+{
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+	if(!pController)
+		return;
+
+	const int MinGx = (int)floor((m_Pos.x - m_Size.x) / 32.0f);
+	const int MaxGx = (int)floor((m_Pos.x + m_Size.x) / 32.0f);
+	const int MinGy = (int)floor((m_Pos.y - m_Size.y) / 32.0f);
+	const int MaxGy = (int)floor((m_Pos.y + m_Size.y) / 32.0f);
+	for(int gy = MinGy; gy <= MaxGy; gy++)
+	{
+		for(int gx = MinGx; gx <= MaxGx; gx++)
+		{
+			CBuilderBlock *pBlock = pController->GetBlockAtGrid(gx, gy);
+			if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || pBlock->GetBlockType() != 3)
+				continue;
+			const int VisibilityClient = m_OwnerId >= 0 && m_OwnerId < MAX_CLIENTS ? m_OwnerId : SERVER_DEMO_CLIENT;
+			if(!pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient))
+				continue;
+			bool TouchingBody = false;
+			for(vec2 Cell : m_vLocalCells)
+			{
+				if(distance(pBlock->GetPos(), m_Pos + RotateLocal(Cell)) <= 36.0f)
+				{
+					TouchingBody = true;
+					break;
+				}
+			}
+			if(!TouchingBody)
+ 				continue;
+
+			ApplySpeedup(direction(pBlock->GetAngle()), pBlock->GetForce() / 50.0f, 0, TILE_SPEED_BOOST);
+		}
+	}
+}
+
+void CPhysicalBlock::StabilizeRotation(float Strength)
+{
+	constexpr float QuarterTurn = 1.57079632679f;
+	const float TargetAngle = std::round(m_Angle / QuarterTurn) * QuarterTurn;
+	const float Delta = NormalizeRadians(TargetAngle - m_Angle);
+	m_AngularVel += std::clamp(Delta * Strength, -0.035f, 0.035f);
+	m_AngularVel *= std::clamp(1.0f - Strength * 2.2f, 0.25f, 0.98f);
+	if(absolute(Delta) < 0.012f && absolute(m_AngularVel) < 0.01f)
+	{
+		m_Angle = TargetAngle;
+		m_AngularVel = 0.0f;
+	}
+}
+
+vec2 CPhysicalBlock::VelocityAt(vec2 Point) const
+{
+	const vec2 Radius = Point - m_Pos;
+	return m_Vel + vec2(-Radius.y, Radius.x) * m_AngularVel;
+}
+
+bool CPhysicalBlock::ResolveObb(vec2 OtherPos, vec2 OtherSize, float OtherAngle, vec2 OtherVel, float OtherAngularVel, CPhysicalBlock *pOtherBlock)
+{
+	vec2 Normal;
+	float Depth = 0.0f;
+	const bool MovableOther = pOtherBlock != nullptr;
+	vec2 SelfHitPos = m_Pos;
+	vec2 OtherHitPos = OtherPos;
+	if(MovableOther)
+	{
+		bool Hit = false;
+		float BestDepth = 1000000.0f;
+		for(vec2 SelfCell : m_vLocalCells)
+		{
+			const vec2 SelfCellPos = m_Pos + RotateLocal(SelfCell);
+			for(vec2 OtherCell : pOtherBlock->m_vLocalCells)
+			{
+				const vec2 OtherCellPos = pOtherBlock->m_Pos + pOtherBlock->RotateLocal(OtherCell);
+				vec2 TestNormal;
+				float TestDepth = 0.0f;
+				if(!TestSingleObb(SelfCellPos, vec2(32.0f, 32.0f), m_Angle, OtherCellPos, vec2(32.0f, 32.0f), pOtherBlock->m_Angle, &TestNormal, &TestDepth))
+					continue;
+				if(TestDepth < BestDepth)
+				{
+					Hit = true;
+					BestDepth = TestDepth;
+					Normal = TestNormal;
+					Depth = TestDepth;
+					SelfHitPos = SelfCellPos;
+					OtherHitPos = OtherCellPos;
+				}
+			}
+		}
+		if(!Hit)
+			return false;
+	}
+	else if(!TestObb(OtherPos, OtherSize, OtherAngle, &Normal, &Depth, &SelfHitPos, &OtherHitPos))
+	{
+		return false;
+	}
+
+	float SelfMove = MovableOther ? 0.5f : 1.0f;
+	float OtherMove = MovableOther ? 0.5f : 0.0f;
+	if(MovableOther)
+	{
+		const bool SelfBlockedDir = (Normal.y > 0.55f && m_Grounded) || (Normal.y < -0.55f && m_BlockedUp) || (Normal.x < -0.55f && m_BlockedLeft) || (Normal.x > 0.55f && m_BlockedRight);
+		const bool OtherBlockedDir = (Normal.y < -0.55f && pOtherBlock->m_Grounded) || (Normal.y > 0.55f && pOtherBlock->m_BlockedUp) || (Normal.x > 0.55f && pOtherBlock->m_BlockedLeft) || (Normal.x < -0.55f && pOtherBlock->m_BlockedRight);
+		if(SelfBlockedDir && !OtherBlockedDir)
+		{
+			SelfMove = 0.0f;
+			OtherMove = 1.0f;
+		}
+		else if(OtherBlockedDir && !SelfBlockedDir)
+		{
+			SelfMove = 1.0f;
+			OtherMove = 0.0f;
+		}
+		else if(SelfBlockedDir && OtherBlockedDir)
+		{
+			SelfMove = 0.0f;
+			OtherMove = 0.0f;
+		}
+	}
+
+	const float TotalPush = Depth + 0.1f;
+	vec2 SelfDelta = Normal * (TotalPush * SelfMove);
+	vec2 OtherDelta = -Normal * (TotalPush * OtherMove);
+	const bool SelfBlocked = SelfMove > 0.0f && MapBlockedAt(m_Pos + SelfDelta, m_Angle);
+	const bool OtherBlocked = MovableOther && OtherMove > 0.0f && pOtherBlock->MapBlockedAt(pOtherBlock->m_Pos + OtherDelta, pOtherBlock->m_Angle);
+	if(SelfBlocked && MovableOther && !OtherBlocked)
+	{
+		OtherDelta -= Normal * (TotalPush * SelfMove);
+		SelfDelta = vec2(0.0f, 0.0f);
+	}
+	if(OtherBlocked && !SelfBlocked)
+	{
+		SelfDelta += Normal * (TotalPush * OtherMove);
+		OtherDelta = vec2(0.0f, 0.0f);
+	}
+	if(!MapBlockedAt(m_Pos + SelfDelta, m_Angle))
+		m_Pos += SelfDelta;
+	if(MovableOther && !pOtherBlock->MapBlockedAt(pOtherBlock->m_Pos + OtherDelta, pOtherBlock->m_Angle))
+		pOtherBlock->m_Pos += OtherDelta;
+
+	if(!MovableOther)
+	{
+		const float NormalSpeed = dot(m_Vel, Normal);
+		if(NormalSpeed < 0.0f)
+			m_Vel -= Normal * (NormalSpeed * 1.18f);
+		if(Normal.y < -0.55f)
+		{
+			m_Vel.x *= 0.94f;
+			m_AngularVel *= 0.45f;
+			StabilizeRotation(0.16f);
+		}
+		else if(absolute(Normal.x) > 0.55f || Normal.y > 0.55f)
+		{
+			m_AngularVel *= 0.55f;
+			StabilizeRotation(0.08f);
+		}
+		m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
+		m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
+		m_AngularVel = std::clamp(m_AngularVel, -0.25f, 0.25f);
+		UpdateMapContacts();
+		return true;
+	}
+
+	const vec2 ContactPoint = (SelfHitPos + OtherHitPos) * 0.5f - Normal * (Depth * 0.5f);
+	const vec2 SelfContactVel = VelocityAt(ContactPoint);
+	const vec2 OtherContactVel = MovableOther ? pOtherBlock->VelocityAt(ContactPoint) : OtherVel + vec2(-(ContactPoint.y - OtherPos.y), ContactPoint.x - OtherPos.x) * OtherAngularVel;
+	const float ClosingSpeed = dot(SelfContactVel - OtherContactVel, Normal);
+	const bool SelfAgainstMap = (Normal.y > 0.55f && m_Grounded) || (Normal.y < -0.55f && m_BlockedUp) || (Normal.x < -0.55f && m_BlockedLeft) || (Normal.x > 0.55f && m_BlockedRight);
+	const bool OtherAgainstMap = MovableOther && ((Normal.y < -0.55f && pOtherBlock->m_Grounded) || (Normal.y > 0.55f && pOtherBlock->m_BlockedUp) || (Normal.x > 0.55f && pOtherBlock->m_BlockedLeft) || (Normal.x < -0.55f && pOtherBlock->m_BlockedRight));
+	const bool GroundedSideContact = absolute(Normal.x) > 0.55f && (m_Grounded || pOtherBlock->m_Grounded);
+	if(GroundedSideContact)
+	{
+		const float SelfNormalSpeed = dot(m_Vel, Normal);
+		const float OtherNormalSpeed = dot(pOtherBlock->m_Vel, Normal);
+		if(SelfNormalSpeed - OtherNormalSpeed < 0.0f)
+		{
+			const float AverageSpeed = (SelfNormalSpeed + OtherNormalSpeed) * 0.5f;
+			const float SeparationSpeed = (OtherNormalSpeed - SelfNormalSpeed) * 0.35f;
+			m_Vel += Normal * (AverageSpeed + SeparationSpeed - SelfNormalSpeed);
+			pOtherBlock->m_Vel += Normal * (AverageSpeed - SeparationSpeed - OtherNormalSpeed);
+		}
+		m_AngularVel *= 0.62f;
+		pOtherBlock->m_AngularVel *= 0.62f;
+		StabilizeRotation(0.035f);
+		pOtherBlock->StabilizeRotation(0.035f);
+	}
+	if(SelfAgainstMap && dot(m_Vel, Normal) < 0.0f)
+		m_Vel -= Normal * dot(m_Vel, Normal);
+	if(OtherAgainstMap && dot(pOtherBlock->m_Vel, -Normal) < 0.0f)
+		pOtherBlock->m_Vel += Normal * dot(pOtherBlock->m_Vel, -Normal);
+	if(ClosingSpeed < 0.0f && !SelfAgainstMap && !OtherAgainstMap && !GroundedSideContact)
+	{
+		const float Restitution = MovableOther ? 0.45f : 0.28f;
+		const float ImpulseAmount = minimum(-(1.0f + Restitution) * ClosingSpeed / (MovableOther ? 2.0f : 1.0f), 12.0f);
+		ApplyImpulse(Normal * ImpulseAmount, ContactPoint);
+		if(MovableOther)
+			pOtherBlock->ApplyImpulse(-Normal * ImpulseAmount, ContactPoint);
+	}
+
+	m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
+	m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
+	m_AngularVel = std::clamp(m_AngularVel, -0.25f, 0.25f);
+	if(MovableOther)
+	{
+		pOtherBlock->m_Vel.x = std::clamp(pOtherBlock->m_Vel.x, -64.0f, 64.0f);
+		pOtherBlock->m_Vel.y = std::clamp(pOtherBlock->m_Vel.y, -64.0f, 64.0f);
+		pOtherBlock->m_AngularVel = std::clamp(pOtherBlock->m_AngularVel, -0.25f, 0.25f);
+		pOtherBlock->UpdateMapContacts();
+	}
+	UpdateMapContacts();
+	return true;
+}
+
+void CPhysicalBlock::ResolveStaticBuilderCollisions()
+{
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+	if(!pController)
+		return;
+
+	const int MinGx = (int)floor((m_Pos.x - m_Size.x - 32.0f) / 32.0f);
+	const int MaxGx = (int)floor((m_Pos.x + m_Size.x + 32.0f) / 32.0f);
+	const int MinGy = (int)floor((m_Pos.y - m_Size.y - 32.0f) / 32.0f);
+	const int MaxGy = (int)floor((m_Pos.y + m_Size.y + 32.0f) / 32.0f);
+
+	for(int gy = MinGy; gy <= MaxGy; gy++)
+	{
+		for(int gx = MinGx; gx <= MaxGx; gx++)
+		{
+			CBuilderBlock *pBlock = pController->GetBlockAtGrid(gx, gy);
+			if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
+				continue;
+			const int VisibilityClient = m_OwnerId >= 0 && m_OwnerId < MAX_CLIENTS ? m_OwnerId : SERVER_DEMO_CLIENT;
+			if(!pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient))
+				continue;
+			ResolveObb(pBlock->GetPos(), vec2(32.0f, 32.0f), 0.0f, vec2(0, 0), 0.0f, nullptr);
+		}
+	}
+}
+
+void CPhysicalBlock::ResolvePhysicalBlockCollisions()
+{
+	for(int SolverIteration = 0; SolverIteration < 3; SolverIteration++)
+	{
+		bool ResolvedAny = false;
+		for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
+			pEnt; pEnt = pEnt->TypeNext())
+		{
+			CPhysicalBlock *pOther = dynamic_cast<CPhysicalBlock *>(pEnt);
+			if(!pOther || pOther == this || pOther->IsMarkedForDestroy())
+				continue;
+			if(pOther->GetId() < GetId())
+				continue;
+
+			ResolvedAny |= ResolveObb(pOther->m_Pos, pOther->m_Size, pOther->m_Angle, pOther->m_Vel, pOther->m_AngularVel, pOther);
+		}
+		if(!ResolvedAny)
+			break;
+	}
+}
+
+void CPhysicalBlock::ResolveCharacterCollisions()
+{
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+
+	for(int SolverIteration = 0; SolverIteration < 3; SolverIteration++)
+	{
+		for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+			pChar; pChar = (CCharacter *)pChar->TypeNext())
+		{
+			if(!pChar->IsAlive() || !pChar->GetPlayer())
+				continue;
+
+			const int ClientId = pChar->GetPlayer()->GetCid();
+			if(pController && !pController->IsBlockVisibleTo(m_OwnerId, ClientId))
+				continue;
+
+			vec2 CharPos = pChar->GetPos();
+			vec2 PrevCharPos = CharPos;
+			const bool HasPrevCharPos = m_aHasLastCharacterPos[ClientId];
+			if(HasPrevCharPos)
+				PrevCharPos = m_aLastCharacterPos[ClientId];
+
+			auto StoreCharacterPos = [&]() {
+				if(SolverIteration == 0)
+				{
+					m_aLastCharacterPos[ClientId] = pChar->GetPos();
+					m_aHasLastCharacterPos[ClientId] = true;
+				}
+			};
+
+			if(SolverIteration == 0)
+			{
+				const bool WasInsideBody = HasPrevCharPos && IsPointInsideBodyBoundsAt(PrevCharPos, m_PrevPos, m_PrevAngle);
+				const bool IsInsideBody = IsPointInsideBodyBounds(CharPos);
+				if(HasPrevCharPos && (WasInsideBody || IsInsideBody))
+				{
+					const vec2 CarriedPos = ApplyBodyDeltaToPoint(PrevCharPos, CharPos);
+					const vec2 CarryDelta = CarriedPos - CharPos;
+					const float CarryLength = length(CarryDelta);
+					if(CarryLength > 0.01f && CarryLength < 96.0f)
+					{
+						vec2 SafeCarriedPos = CharPos;
+						const int Steps = std::clamp((int)(CarryLength / 4.0f) + 1, 1, 24);
+						for(int Step = 1; Step <= Steps; Step++)
+						{
+							const vec2 Candidate = CharPos + CarryDelta * ((float)Step / (float)Steps);
+							if(Collision()->TestBox(Candidate, CCharacterCore::PhysicalSizeVec2()))
+								break;
+							SafeCarriedPos = Candidate;
+						}
+						if(distance(SafeCarriedPos, CharPos) > 0.01f)
+						{
+							pChar->SetPosition(SafeCarriedPos);
+							vec2 CharVel = pChar->Core()->m_Vel;
+							CharVel += (SafeCarriedPos - CharPos) * 0.32f;
+							pChar->SetVelocity(CharVel);
+							CharPos = SafeCarriedPos;
+						}
+					}
+				}
+
+				vec2 BlockedPos;
+				if(HasPrevCharPos && distance(PrevCharPos, CharPos) > 0.1f && IntersectBodyOutline(PrevCharPos, CharPos, &BlockedPos) && !Collision()->TestBox(BlockedPos, CCharacterCore::PhysicalSizeVec2()))
+				{
+					pChar->SetPosition(BlockedPos);
+					vec2 CharVel = pChar->Core()->m_Vel;
+					CharVel *= 0.35f;
+					pChar->SetVelocity(CharVel);
+					StoreCharacterPos();
+					continue;
+				}
+			}
+
+			vec2 Normal;
+			float Depth = 0.0f;
+			vec2 SelfHitPos;
+			vec2 OtherHitPos;
+			if(!TestObb(CharPos, CCharacterCore::PhysicalSizeVec2(), 0.0f, &Normal, &Depth, &SelfHitPos, &OtherHitPos))
+			{
+				vec2 SupportPoint;
+				vec2 SupportNormal;
+				if(FindCharacterSupport(pChar, &SupportPoint, &SupportNormal))
+				{
+					pChar->ResetJumps();
+					vec2 SupportVel = VelocityAt(SupportPoint);
+					vec2 CharVel = pChar->Core()->m_Vel;
+					if(CharVel.y >= SupportVel.y)
+						CharVel.y = SupportVel.y;
+					const float HorizontalPush = std::clamp((CharVel.x - SupportVel.x) * 0.035f, -0.45f, 0.45f);
+					m_Vel.x += HorizontalPush;
+					m_AngularVel += std::clamp(Cross(SupportPoint - m_Pos, vec2(HorizontalPush, 0.0f)) * 0.0011f, -0.018f, 0.018f);
+					CharVel.x += (SupportVel.x - CharVel.x) * 0.05f;
+					pChar->SetVelocity(CharVel);
+				}
+				else if(SolverIteration == 0 && IsPointInsideBodyBounds(CharPos))
+				{
+					vec2 CarryVel = VelocityAt(CharPos);
+					vec2 CharVel = pChar->Core()->m_Vel;
+					CharVel += (CarryVel - CharVel) * 0.26f;
+					pChar->SetVelocity(CharVel);
+					const vec2 ClampedPos = ClampPointInsideBodyBounds(CharPos);
+					if(distance(ClampedPos, CharPos) > 0.1f && !Collision()->TestBox(ClampedPos, CCharacterCore::PhysicalSizeVec2()))
+						pChar->SetPosition(ClampedPos);
+				}
+				StoreCharacterPos();
+				continue;
+			}
+
+			vec2 NewPos = CharPos;
+			vec2 NewVel = pChar->Core()->m_Vel;
+			const vec2 ContactPoint = (SelfHitPos + OtherHitPos) * 0.5f - Normal * (Depth * 0.5f);
+
+			NewPos -= Normal * (Depth + 0.1f);
+			if(absolute(Normal.y) > absolute(Normal.x))
+			{
+				const float BlockNormalVel = dot(VelocityAt(ContactPoint), Normal);
+				const float NewNormalVel = dot(NewVel, Normal);
+				if(NewNormalVel > BlockNormalVel)
+					NewVel -= Normal * (NewNormalVel - BlockNormalVel);
+				if(Normal.y > 0.0f)
+				{
+					pChar->ResetJumps();
+					const float HorizontalPush = std::clamp((NewVel.x - m_Vel.x) * 0.04f, -0.55f, 0.55f);
+					m_Vel.x += HorizontalPush;
+					m_AngularVel += std::clamp(Cross(ContactPoint - m_Pos, vec2(HorizontalPush, 0.0f)) * 0.0012f, -0.02f, 0.02f);
+				}
+			}
+			else
+			{
+				const float TeePushSpeed = dot(NewVel, Normal);
+				const float BlockSpeed = dot(VelocityAt(ContactPoint), Normal);
+
+				if(TeePushSpeed > BlockSpeed)
+				{
+					const float Impulse = minimum((TeePushSpeed - BlockSpeed) * 0.72f, 7.0f);
+					ApplyImpulse(Normal * Impulse, ContactPoint);
+				}
+				else if(BlockSpeed > 0.0f)
+				{
+					m_Vel.x *= 0.72f;
+					m_AngularVel *= 0.86f;
+				}
+
+				const float NewVelIntoBlock = dot(NewVel, Normal);
+				const float BlockVelIntoTee = dot(VelocityAt(ContactPoint), Normal);
+				if(NewVelIntoBlock > BlockVelIntoTee)
+					NewVel -= Normal * (NewVelIntoBlock - BlockVelIntoTee);
+			}
+
+			m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
+			m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
+			m_AngularVel = std::clamp(m_AngularVel, -0.25f, 0.25f);
+			if(Collision()->TestBox(NewPos, CCharacterCore::PhysicalSizeVec2()))
+			{
+				m_Vel.x *= 0.2f;
+				m_Vel.y *= 0.2f;
+				m_AngularVel *= 0.4f;
+				NewPos = CharPos;
+			}
+			pChar->SetPosition(NewPos);
+			pChar->SetVelocity(NewVel);
+			StoreCharacterPos();
+		}
+	}
+}
+
+void CPhysicalBlock::Snap(int SnappingClient)
+{
+	if(NetworkClipped(SnappingClient) && m_Size.x <= 32.0f && m_Size.y <= 32.0f)
+		return;
+
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+	if(pController && !pController->IsBlockVisibleTo(m_OwnerId, SnappingClient))
+		return;
+
+	DrawBlock(SnappingClient);
+}
+
+void CPhysicalBlock::DrawBlock(int SnappingClient)
+{
+	const BlockTypeConfig *pConfig = CBuilderBlock::GetBlockTypeConfig(m_BlockType);
+	const int LaserType = pConfig ? pConfig->laserType : LASERTYPE_RIFLE;
+	const int Color = pConfig ? pConfig->color : 0x0000FF;
+
+	const int Version = GameServer()->GetClientVersion(SnappingClient);
+	CSnapContext Ctx(Version, Server()->IsSixup(SnappingClient), SnappingClient);
+	const int NumEdges = (int)m_vLocalOutlineEdges.size();
+	for(int i = 0; i < NumEdges && i < (int)m_LaserIds.size(); i++)
+	{
+		const vec2 From = m_Pos + RotateLocal(m_vLocalOutlineEdges[i].first);
+		const vec2 To = m_Pos + RotateLocal(m_vLocalOutlineEdges[i].second);
+		if(NetworkClippedLine(SnappingClient, From, To))
+			continue;
+		GameServer()->SnapLaserObject(Ctx, m_LaserIds[i], From, To,
+			Server()->Tick(), -1, LaserType, 0, Color);
+	}
+
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+	if(!pController || !pController->IsPhysicalDebugEnabled(SnappingClient) || (int)m_LaserIds.size() < NumEdges + 2)
+		return;
+
+	const float Speed = length(m_Vel);
+	if(Speed > 0.05f)
+	{
+		const vec2 VelocityEnd = m_Pos + normalize(m_Vel) * minimum(Speed * 3.0f, 96.0f);
+		if(!NetworkClippedLine(SnappingClient, m_Pos, VelocityEnd))
+		{
+			GameServer()->SnapLaserObject(Ctx, m_LaserIds[NumEdges], m_Pos, VelocityEnd,
+				Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0x00FFFF);
+		}
+	}
+
+	const vec2 FacingEnd = m_Pos + RotateLocal(vec2(22.0f, 0.0f));
+	if(!NetworkClippedLine(SnappingClient, m_Pos, FacingEnd))
+	{
+		GameServer()->SnapLaserObject(Ctx, m_LaserIds[NumEdges + 1], m_Pos, FacingEnd,
+			Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, 0xFF00FF);
+	}
+}

@@ -2735,20 +2735,18 @@ if(SERVER)
   set_src(GAME_SERVER GLOB_RECURSE src/game/server
     ddracechat.cpp
     ddracecommands.cpp
-    entities/character.cpp
-    entities/character.h
-    entities/door.cpp
-    entities/door.h
-    entities/previewable_entity.cpp
-    entities/previewable_entity.h
-    entities/builder_block.h
-    entities/builder_block.cpp
-    entities/builderpreview.cpp
-    entities/builderpreview.h
-    entities/demolish_preview.cpp
-    entities/demolish_preview.h
     entities/block_selector.cpp
     entities/block_selector.h
+    entities/builder_block.cpp
+    entities/builder_block.h
+    entities/builderpreview.cpp
+    entities/builderpreview.h
+    entities/character.cpp
+    entities/character.h
+    entities/demolish_preview.cpp
+    entities/demolish_preview.h
+    entities/door.cpp
+    entities/door.h
     entities/dragger.cpp
     entities/dragger.h
     entities/dragger_beam.cpp
@@ -2761,6 +2759,10 @@ if(SERVER)
     entities/light.h
     entities/pickup.cpp
     entities/pickup.h
+    entities/physical_block.cpp
+    entities/physical_block.h
+    entities/previewable_entity.cpp
+    entities/previewable_entity.h
     entities/plasma.cpp
     entities/plasma.h
     entities/projectile.cpp

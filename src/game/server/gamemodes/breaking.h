@@ -69,6 +69,7 @@ public:
 	bool CanDemolishBlockAt(vec2 Pos, int ClientId) override;
 	bool AreBuildToolsEnabled(int ClientId) const override;
 	bool AllowBlockSelection(int ClientId) const override { return false; }
+	bool OnWeaponFire(class CCharacter *pChr, int Weapon, vec2 Direction, vec2 ProjStartPos) override { return false; }
 	void HandlePlayerBroadcast(int ClientId) override;
 	void HandleF4Input(int ClientId);
 	bool OnBuilderBlockPlaced(int ClientId, vec2 Pos, class CBuilderBlock *pBlock) override;
