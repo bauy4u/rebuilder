@@ -104,35 +104,81 @@ void CFlowingFreeze::Snap(int SnappingClient)
 		return;
 
 	const int Version = GameServer()->GetClientVersion(SnappingClient);
-	const vec2 Half(16.0f, 16.0f);
-	const vec2 Corners[4] = {
-		m_Pos + vec2(-Half.x, -Half.y),
-		m_Pos + vec2(Half.x, -Half.y),
-		m_Pos + vec2(Half.x, Half.y),
-		m_Pos + vec2(-Half.x, Half.y)};
 	const int Color = 0xFF0000;
 	const int Gx = (int)floor(m_Pos.x / 32.0f);
 	const int Gy = (int)floor(m_Pos.y / 32.0f);
-	const int Dx[4] = {0, 1, 0, -1};
-	const int Dy[4] = {-1, 0, 1, 0};
 
-	for(int i = 0; i < 4; i++)
-	{
-		CFlowingFreeze *pNeighbor = pController ? pController->GetFlowingFreezeAtGrid(Gx + Dx[i], Gy + Dy[i]) : nullptr;
-		if(pNeighbor && pNeighbor->GetOwnerId() == m_OwnerId)
-			continue;
-		const int Next = (i + 1) % 4;
-		if(NetworkClippedLine(SnappingClient, Corners[i], Corners[Next]))
-			continue;
+	auto GetFreeze = [&](int X, int Y) -> CFlowingFreeze * {
+		return pController ? pController->GetFlowingFreezeAtGrid(X, Y) : nullptr;
+	};
+	auto SameOwnerFreeze = [&](int X, int Y) {
+		CFlowingFreeze *pFreeze = GetFreeze(X, Y);
+		return pFreeze && pFreeze->GetOwnerId() == m_OwnerId;
+	};
+	auto TopOffset = [&](int X, int Y) {
+		CFlowingFreeze *pFreeze = GetFreeze(X, Y);
+		const int Level = pFreeze ? pFreeze->GetLevel() : m_Level;
+		return -16.0f + (float)Level * 2.5f;
+	};
+	auto Center = [](int X, int Y) {
+		return vec2(X * 32.0f + 16.0f, Y * 32.0f + 16.0f);
+	};
+	auto TopExposed = [&](int X, int Y) { return SameOwnerFreeze(X, Y) && !SameOwnerFreeze(X, Y - 1); };
+	auto BottomExposed = [&](int X, int Y) { return SameOwnerFreeze(X, Y) && !SameOwnerFreeze(X, Y + 1); };
+	auto LeftExposed = [&](int X, int Y) { return SameOwnerFreeze(X, Y) && !SameOwnerFreeze(X - 1, Y); };
+	auto RightExposed = [&](int X, int Y) { return SameOwnerFreeze(X, Y) && !SameOwnerFreeze(X + 1, Y); };
+	auto SnapLine = [&](int LaserId, vec2 From, vec2 To) {
+		if(NetworkClippedLine(SnappingClient, From, To))
+			return;
 		GameServer()->SnapLaserObject(
 			CSnapContext(Version, Server()->IsSixup(SnappingClient), SnappingClient),
-			m_LaserIds[i],
-			Corners[i],
-			Corners[Next],
+			LaserId,
+			From,
+			To,
 			Server()->Tick(),
 			-1,
 			LASERTYPE_FREEZE,
 			0,
 			Color);
+	};
+
+	if(TopExposed(Gx, Gy) && !TopExposed(Gx - 1, Gy))
+	{
+		int EndX = Gx;
+		while(TopExposed(EndX + 1, Gy))
+			EndX++;
+		const vec2 From = Center(Gx, Gy) + vec2(-16.0f, TopOffset(Gx, Gy));
+		const vec2 To = Center(EndX, Gy) + vec2(16.0f, TopOffset(EndX, Gy));
+		SnapLine(m_LaserIds[0], From, To);
+	}
+
+	if(RightExposed(Gx, Gy) && !RightExposed(Gx, Gy - 1))
+	{
+		int EndY = Gy;
+		while(RightExposed(Gx, EndY + 1))
+			EndY++;
+		const vec2 From = Center(Gx, Gy) + vec2(16.0f, TopOffset(Gx, Gy));
+		const vec2 To = Center(Gx, EndY) + vec2(16.0f, 16.0f);
+		SnapLine(m_LaserIds[1], From, To);
+	}
+
+	if(BottomExposed(Gx, Gy) && !BottomExposed(Gx - 1, Gy))
+	{
+		int EndX = Gx;
+		while(BottomExposed(EndX + 1, Gy))
+			EndX++;
+		const vec2 From = Center(Gx, Gy) + vec2(-16.0f, 16.0f);
+		const vec2 To = Center(EndX, Gy) + vec2(16.0f, 16.0f);
+		SnapLine(m_LaserIds[2], From, To);
+	}
+
+	if(LeftExposed(Gx, Gy) && !LeftExposed(Gx, Gy - 1))
+	{
+		int EndY = Gy;
+		while(LeftExposed(Gx, EndY + 1))
+			EndY++;
+		const vec2 From = Center(Gx, Gy) + vec2(-16.0f, TopOffset(Gx, Gy));
+		const vec2 To = Center(Gx, EndY) + vec2(-16.0f, 16.0f);
+		SnapLine(m_LaserIds[3], From, To);
 	}
 }
