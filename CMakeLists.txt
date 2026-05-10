@@ -2755,6 +2755,8 @@ if(SERVER)
     entities/gun.h
     entities/laser.cpp
     entities/laser.h
+    entities/flowing_freeze.cpp
+    entities/flowing_freeze.h
     entities/light.cpp
     entities/light.h
     entities/pickup.cpp

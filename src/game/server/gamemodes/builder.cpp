@@ -11,6 +11,7 @@
 #include <game/version.h>  
 #include "../entities/builder_block.h"  
 #include "../entities/demolish_preview.h"
+#include "../entities/flowing_freeze.h"
 #include "../entities/physical_block.h"
 #include <game/mapitems.h>
 #include "../entities/block_selector.h"
@@ -66,6 +67,7 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) 
     m_BlockOutlineBounds.clear();
     m_OrphanedDoors.clear();
     m_BlockGrid.clear();
+    m_FlowingFreezeGrid.clear();
 
       
     // 初始化玩家状态数组  
@@ -115,6 +117,7 @@ CGameControllerBuilder::~CGameControllerBuilder()
     m_BlockDoorMap.clear();
     m_OrphanedDoors.clear();
     m_BlockGrid.clear();
+    m_FlowingFreezeGrid.clear();
 }
   
 void CGameControllerBuilder::OnCharacterSpawn(class CCharacter *pChr)  
@@ -177,7 +180,10 @@ void CGameControllerBuilder::OnPlayerDisconnect(class CPlayer *pPlayer, const ch
 
 	// 玩家未使用/remain则自动清除其所放置的方块
 	if(!m_aPlayerRemainBlocks[ClientId])
+	{
 		ClearPlayerBlocks(ClientId);
+		ClearPlayerFlowingFreeze(ClientId);
+	}
 }   
   
 void CGameControllerBuilder::Tick()  
@@ -500,10 +506,15 @@ bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Dir
 		To = BeforeCollisionPos;
 
 	CBuilderBlock *pBlock = IntersectActivatableBlock(ClientId, ProjStartPos, To);
-	if(pBlock && ActivatePhysicalBlock(ClientId, pBlock))
+	if(pBlock && pBlock->GetBlockType() == 0 && ActivatePhysicalBlock(ClientId, pBlock))
 	{
 		GameServer()->CreateHammerHit(pBlock->GetPos(), pChr->TeamMask());
 		GameServer()->SendChatTarget(ClientId, "已活化NOHOOK方块组");
+	}
+	else if(pBlock && pBlock->GetBlockType() == 1 && ActivateFreezeFlow(ClientId, pBlock))
+	{
+		GameServer()->CreateHammerHit(pBlock->GetPos(), pChr->TeamMask());
+		GameServer()->SendChatTarget(ClientId, "已活化FREEZE流体");
 	}
 
 	GameServer()->CreateSound(pChr->GetPos(), SOUND_LASER_FIRE, pChr->TeamMask());
@@ -520,7 +531,7 @@ CBuilderBlock *CGameControllerBuilder::IntersectActivatableBlock(int ClientId, v
 		CBuilderBlock *pBlock = Pair.second;
 		if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy())
 			continue;
-		if(pBlock->GetBlockType() != 0)
+		if(pBlock->GetBlockType() != 0 && pBlock->GetBlockType() != 1)
 			continue;
 		if(!IsBlockVisibleToSnap(ClientId, pBlock->GetPos(), pBlock->GetOwnerId()))
 			continue;
@@ -590,6 +601,47 @@ bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *
 	SetBlockGroupsDirty();
 
 	dbg_msg("builder", "Player %d activated physical block group (%d blocks) at %.1f %.1f", ClientId, (int)Group.size(), Pos.x, Pos.y);
+	return true;
+}
+
+bool CGameControllerBuilder::ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock)
+{
+	if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || pBlock->GetBlockType() != 1)
+		return false;
+	if(!IsBlockVisibleToSnap(ClientId, pBlock->GetPos(), pBlock->GetOwnerId()))
+		return false;
+	if((int)m_FlowingFreezeGrid.size() >= MAX_FLOWING_FREEZE_CELLS)
+	{
+		GameServer()->SendChatTarget(ClientId, "FREEZE流体数量已达上限");
+		return false;
+	}
+
+	const vec2 Pos = pBlock->GetPos();
+	const int OwnerId = pBlock->GetOwnerId();
+	const int Gx = (int)floor(Pos.x / 32.0f);
+	const int Gy = (int)floor(Pos.y / 32.0f);
+
+	static const int dx[] = {0, 1, 0, -1};
+	static const int dy[] = {-1, 0, 1, 0};
+	std::set<CBuilderBlock *> DirtyNeighbors;
+	for(int i = 0; i < 4; i++)
+	{
+		CBuilderBlock *pNeighbor = GetBlockAtGrid(Gx + dx[i], Gy + dy[i]);
+		if(pNeighbor && pNeighbor != pBlock && pNeighbor->IsPlaced() && !pNeighbor->IsMarkedForDestroy())
+			DirtyNeighbors.insert(pNeighbor);
+	}
+
+	ClearBlockOutline(pBlock);
+	UnregisterBlock(pBlock);
+	pBlock->Reset();
+	for(CBuilderBlock *pNeighbor : DirtyNeighbors)
+		MarkBlockGroupDirty(pNeighbor);
+	SetBlockGroupsDirty();
+
+	if(!SpawnFlowingFreeze(OwnerId, Gx, Gy, 0))
+		return false;
+
+	dbg_msg("builder", "Player %d activated flowing freeze at %d %d", ClientId, Gx, Gy);
 	return true;
 }
 
@@ -1892,4 +1944,69 @@ bool CGameControllerBuilder::IsBlockValid(CBuilderBlock* pBlock)
 	uint64_t Key = PosToGridKey(pBlock->GetPos());
 	auto it = m_BlockGrid.find(Key);
 	return it != m_BlockGrid.end() && it->second == pBlock;
+}
+
+void CGameControllerBuilder::RegisterFlowingFreeze(CFlowingFreeze *pFreeze)
+{
+	if(!pFreeze)
+		return;
+	m_FlowingFreezeGrid[PosToGridKey(pFreeze->GetPos())] = pFreeze;
+}
+
+void CGameControllerBuilder::UnregisterFlowingFreeze(CFlowingFreeze *pFreeze)
+{
+	if(!pFreeze)
+		return;
+	const uint64_t Key = PosToGridKey(pFreeze->GetPos());
+	auto it = m_FlowingFreezeGrid.find(Key);
+	if(it != m_FlowingFreezeGrid.end() && it->second == pFreeze)
+		m_FlowingFreezeGrid.erase(it);
+}
+
+CFlowingFreeze *CGameControllerBuilder::GetFlowingFreezeAtGrid(int gx, int gy)
+{
+	auto it = m_FlowingFreezeGrid.find(GridKey(gx, gy));
+	if(it != m_FlowingFreezeGrid.end())
+		return it->second;
+	return nullptr;
+}
+
+bool CGameControllerBuilder::CanFlowingFreezeOccupyGrid(int gx, int gy)
+{
+	const vec2 Pos(gx * 32.0f + 16.0f, gy * 32.0f + 16.0f);
+	if(gx < -200 || gx > GameServer()->Collision()->GetWidth() + 200 ||
+		gy < -200 || gy > GameServer()->Collision()->GetHeight() + 200)
+		return false;
+	if(GameServer()->Collision()->TestBox(Pos, vec2(28.0f, 28.0f)))
+		return false;
+	if(GetBlockAtGrid(gx, gy))
+		return false;
+	if(GetFlowingFreezeAtGrid(gx, gy))
+		return false;
+	return true;
+}
+
+bool CGameControllerBuilder::SpawnFlowingFreeze(int OwnerId, int gx, int gy, int Level)
+{
+	if((int)m_FlowingFreezeGrid.size() >= MAX_FLOWING_FREEZE_CELLS)
+		return false;
+	if(!CanFlowingFreezeOccupyGrid(gx, gy))
+		return false;
+
+	CFlowingFreeze *pFreeze = new CFlowingFreeze(&GameServer()->m_World, vec2(gx * 32.0f + 16.0f, gy * 32.0f + 16.0f), OwnerId, Level);
+	RegisterFlowingFreeze(pFreeze);
+	return true;
+}
+
+void CGameControllerBuilder::ClearPlayerFlowingFreeze(int ClientId)
+{
+	std::vector<CFlowingFreeze *> vpFreeze;
+	for(auto &Pair : m_FlowingFreezeGrid)
+	{
+		CFlowingFreeze *pFreeze = Pair.second;
+		if(pFreeze && pFreeze->GetOwnerId() == ClientId)
+			vpFreeze.push_back(pFreeze);
+	}
+	for(CFlowingFreeze *pFreeze : vpFreeze)
+		pFreeze->Reset();
 }

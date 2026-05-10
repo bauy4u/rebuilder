@@ -13,6 +13,7 @@
 class CBuilderBlock;
 class CBlockSelector;
 class CDoor;
+class CFlowingFreeze;
 
 
   
@@ -84,11 +85,13 @@ protected:
 
     // 网格空间索引 (Phase 1)
     std::unordered_map<uint64_t, CBuilderBlock*> m_BlockGrid;
+    std::unordered_map<uint64_t, CFlowingFreeze*> m_FlowingFreezeGrid;
 
 
     // 分帧处理常量 (Phase 6)
     static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 2;
     static constexpr int MAX_PHYSICAL_GROUP_BLOCKS = 32;
+    static constexpr int MAX_FLOWING_FREEZE_CELLS = 512;
 
 
 
@@ -173,6 +176,7 @@ public:
     bool IsOutlineBoundsClipped(CBuilderBlock *pLeader, int SnappingClient);
     CBuilderBlock *IntersectActivatableBlock(int ClientId, vec2 From, vec2 To);
     bool ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock);
+    bool ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock);
     bool IntersectSegmentBox(vec2 From, vec2 To, vec2 Center, vec2 Size, float *pOutFraction) const;
     // 新增：门实体管理方法
     void CreateDoorForBlock(CBuilderBlock* pBlock);
@@ -185,6 +189,12 @@ public:
     void UnregisterBlock(CBuilderBlock* pBlock);
     CBuilderBlock* GetBlockAtGrid(int gx, int gy);
     CBuilderBlock* GetBlockAtPos(vec2 Pos);
+    void RegisterFlowingFreeze(CFlowingFreeze *pFreeze);
+    void UnregisterFlowingFreeze(CFlowingFreeze *pFreeze);
+    CFlowingFreeze *GetFlowingFreezeAtGrid(int gx, int gy);
+    bool CanFlowingFreezeOccupyGrid(int gx, int gy);
+    bool SpawnFlowingFreeze(int OwnerId, int gx, int gy, int Level);
+    void ClearPlayerFlowingFreeze(int ClientId);
     static uint64_t GridKey(int gx, int gy) { return ((uint64_t)(unsigned int)gx << 32) | (unsigned int)gy; }
     static uint64_t PosToGridKey(vec2 Pos) { return GridKey((int)Pos.x / 32, (int)Pos.y / 32); }
 
