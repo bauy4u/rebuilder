@@ -10,7 +10,7 @@
 #include <algorithm>
 #include <cmath>
 
-static constexpr int FLOW_INTERVAL_TICKS = 8;
+static constexpr int FLOW_INTERVAL_TICKS = 20;
 static constexpr int MAX_FLOW_LEVEL = 6;
 
 CFlowingFreeze::CFlowingFreeze(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int Level) :
@@ -21,7 +21,7 @@ CFlowingFreeze::CFlowingFreeze(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, in
 {
 	for(int i = 0; i < 4; i++)
 		m_LaserIds[i] = Server()->SnapNewId();
-	m_NextFlowTick = Server()->Tick() + 1;
+	m_NextFlowTick = Server()->Tick() + FLOW_INTERVAL_TICKS;
 	GameWorld()->InsertEntity(this);
 }
 
@@ -59,6 +59,8 @@ void CFlowingFreeze::Flow()
 		TryFlowTo(0, 1, 0);
 		return;
 	}
+	if(pController->GetFlowingFreezeAtGrid(Gx, Gy + 1))
+		return;
 
 	if(m_Level >= MAX_FLOW_LEVEL)
 		return;
@@ -102,17 +104,23 @@ void CFlowingFreeze::Snap(int SnappingClient)
 		return;
 
 	const int Version = GameServer()->GetClientVersion(SnappingClient);
-	const float Inset = (float)m_Level * 1.25f;
-	const vec2 Half(16.0f - Inset, 16.0f - Inset);
+	const vec2 Half(16.0f, 16.0f);
 	const vec2 Corners[4] = {
 		m_Pos + vec2(-Half.x, -Half.y),
 		m_Pos + vec2(Half.x, -Half.y),
 		m_Pos + vec2(Half.x, Half.y),
 		m_Pos + vec2(-Half.x, Half.y)};
 	const int Color = 0xFF0000;
+	const int Gx = (int)floor(m_Pos.x / 32.0f);
+	const int Gy = (int)floor(m_Pos.y / 32.0f);
+	const int Dx[4] = {0, 1, 0, -1};
+	const int Dy[4] = {-1, 0, 1, 0};
 
 	for(int i = 0; i < 4; i++)
 	{
+		CFlowingFreeze *pNeighbor = pController ? pController->GetFlowingFreezeAtGrid(Gx + Dx[i], Gy + Dy[i]) : nullptr;
+		if(pNeighbor && pNeighbor->GetOwnerId() == m_OwnerId)
+			continue;
 		const int Next = (i + 1) % 4;
 		if(NetworkClippedLine(SnappingClient, Corners[i], Corners[Next]))
 			continue;
