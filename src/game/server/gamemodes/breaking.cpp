@@ -268,6 +268,18 @@ bool CGameControllerBreaking::IsBlockVisibleToSnap(int SnappingClient, vec2 Pos,
 	return false;
 }
 
+bool CGameControllerBreaking::ShouldSkipEntityClipForBlockSnap(CBuilderBlock *pBlock, int SnappingClient)
+{
+	if(SnappingClient == SERVER_DEMO_CLIENT || !pBlock)
+		return false;
+
+	const int Team = Teams().m_Core.Team(SnappingClient);
+	if(!IsActiveRaceTeam(Team) || m_aTeamRenderCache[Team].m_Dirty)
+		return false;
+
+	return m_aTeamRenderCache[Team].m_Outlines.find(pBlock) != m_aTeamRenderCache[Team].m_Outlines.end();
+}
+
 bool CGameControllerBreaking::GetBlockRenderForSnap(CBuilderBlock *pBlock, int SnappingClient, std::vector<std::pair<vec2, vec2>> &OutEdges, bool &OutDrawIndividual)
 {
 	OutEdges.clear();

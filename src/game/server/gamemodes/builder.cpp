@@ -4,6 +4,7 @@
 #include <engine/server.h>  
 #include <engine/shared/config.h>  
 #include <game/server/entities/character.h>  
+#include <game/server/entity.h>
 #include <game/server/gamecontext.h>  
 #include <game/server/player.h>  
 #include <game/version.h>  
@@ -45,6 +46,7 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) 
     m_GroupData.clear();
     m_BlockGroupId.clear();
     m_BlockDoorMap.clear();
+    m_BlockOutlineBounds.clear();
     m_OrphanedDoors.clear();
     m_BlockGrid.clear();
 
@@ -180,26 +182,33 @@ void CGameControllerBuilder::Tick()
 	    vec2 CharPos = pChar->GetPos();
 	    int gx = (int)CharPos.x / 32;
 	    int gy = (int)CharPos.y / 32;
-	    // 检查3x3网格范围内的冰冻方块
+	    // 检查3x3网格范围内的功能方块。按角色查附近格子，比每个方块遍历角色稳定得多。
 	    for(int dx = -1; dx <= 1; dx++)
 	    {
 		    for(int dy = -1; dy <= 1; dy++)
 		    {
 			    CBuilderBlock *pBlock = GetBlockAtGrid(gx + dx, gy + dy);
-			    if(pBlock && pBlock->IsPlaced() && pBlock->GetBlockType() == 1)
+			    if(!pBlock || !pBlock->IsPlaced())
+				    continue;
+			    const int BlockType = pBlock->GetBlockType();
+			    if(BlockType != 1 && BlockType != 3)
+				    continue;
+
+			    int CharOwner = pChar->GetPlayer() ? pChar->GetPlayer()->GetCid() : -1;
+			    if(pBlock->GetOwnerId() >= 0 && CharOwner >= 0 && !IsBlockVisibleTo(pBlock->GetOwnerId(), CharOwner))
+				    continue;
+
+			    if(BlockType == 1)
 			    {
 				    float Dist = distance(CharPos, pBlock->GetPos());
 				    if(Dist < 22.0f)
-				    {
-					    // 队伍隔离：只冰冻同队玩家
-					    {
-						    int CharOwner = pChar->GetPlayer() ? pChar->GetPlayer()->GetCid() : -1;
-						    if(pBlock->GetOwnerId() >= 0 && CharOwner >= 0 && IsBlockVisibleTo(pBlock->GetOwnerId(), CharOwner))
-						    {
-							    pChar->Freeze(3);
-						    }
-					    }
-				    }
+					    pChar->Freeze(3);
+			    }
+			    else if(BlockType == 3)
+			    {
+				    float Dist = distance(CharPos, pBlock->GetPos());
+				    if(Dist < 28.0f)
+					    pChar->AddVelocity(direction(pBlock->GetAngle()) * (pBlock->GetForce() / 50.0f));
 			    }
 		    }
 	    }
@@ -519,6 +528,7 @@ void CGameControllerBuilder::UpdateBlockGroups()
 {    
     // 清理所有轮廓数据
     m_BlockOutlines.clear();
+    m_BlockOutlineBounds.clear();
     m_BlockRenderStates.clear();
     m_GroupData.clear();
     m_BlockGroupId.clear();  
@@ -614,7 +624,7 @@ void CGameControllerBuilder::UpdateBlockGroups()
                 if(isLeaderValid && !MergedOuterEdges.empty())
                 {  
                     // 将轮廓数据存储在控制器中，而不是方块对象中  
-                    m_BlockOutlines[pLeader] = MergedOuterEdges;  
+                    StoreBlockOutline(pLeader, MergedOuterEdges);
                     m_BlockRenderStates[pLeader] = CBuilderBlock::RENDER_AS_LEADER;  
                       
                     // 设置渲染状态并预分配LaserIds
@@ -879,8 +889,58 @@ void CGameControllerBuilder::ClearBlockOutline(CBuilderBlock* pBlock)
     if(pBlock)  
     {  
         m_BlockOutlines.erase(pBlock);  
+        m_BlockOutlineBounds.erase(pBlock);
         m_BlockRenderStates.erase(pBlock);  
     }  
+}
+
+void CGameControllerBuilder::StoreBlockOutline(CBuilderBlock *pLeader, const std::vector<std::pair<vec2, vec2>> &Edges)
+{
+	if(!pLeader || Edges.empty())
+		return;
+
+	m_BlockOutlines[pLeader] = Edges;
+
+	vec2 Min = Edges[0].first;
+	vec2 Max = Edges[0].first;
+	auto Expand = [&](vec2 Pos) {
+		Min.x = minimum(Min.x, Pos.x);
+		Min.y = minimum(Min.y, Pos.y);
+		Max.x = maximum(Max.x, Pos.x);
+		Max.y = maximum(Max.y, Pos.y);
+	};
+	for(const auto &Edge : Edges)
+	{
+		Expand(Edge.first);
+		Expand(Edge.second);
+	}
+	m_BlockOutlineBounds[pLeader] = {Min, Max};
+}
+
+bool CGameControllerBuilder::IsOutlineBoundsClipped(CBuilderBlock *pLeader, int SnappingClient)
+{
+	if(SnappingClient == SERVER_DEMO_CLIENT)
+		return false;
+	if(SnappingClient < 0 || SnappingClient >= MAX_CLIENTS)
+		return true;
+
+	auto BoundsIt = m_BlockOutlineBounds.find(pLeader);
+	if(BoundsIt == m_BlockOutlineBounds.end())
+		return true;
+
+	CPlayer *pPlayer = GameServer()->m_apPlayers[SnappingClient];
+	if(!pPlayer || pPlayer->m_ShowAll)
+		return false;
+
+	const vec2 Min = BoundsIt->second.first;
+	const vec2 Max = BoundsIt->second.second;
+	const vec2 View = pPlayer->m_ViewPos;
+	const vec2 Distance = pPlayer->m_ShowDistance + vec2(64.0f, 64.0f);
+
+	return Max.x < View.x - Distance.x ||
+		Min.x > View.x + Distance.x ||
+		Max.y < View.y - Distance.y ||
+		Min.y > View.y + Distance.y;
 }
 
 void CGameControllerBuilder::OnBuilderBlockDemolished(int ClientId, vec2 Pos)
@@ -1348,6 +1408,11 @@ std::set<CBuilderBlock*> CGameControllerBuilder::FindConnectedGroup(CBuilderBloc
 
 void CGameControllerBuilder::ApplyGroupRenderState(const std::set<CBuilderBlock*>& Group)  
 {  
+    for(CBuilderBlock *pBlock : Group)
+    {
+        ClearBlockOutline(pBlock);
+    }
+
     if(Group.size() == 1)  
     {  
         CBuilderBlock* pBlock = *Group.begin();  
@@ -1365,7 +1430,7 @@ void CGameControllerBuilder::ApplyGroupRenderState(const std::set<CBuilderBlock*
         CBuilderBlock* pLeader = FindGroupLeader(GroupVector);  
         if(pLeader && !MergedOuterEdges.empty())  
         {  
-            m_BlockOutlines[pLeader] = MergedOuterEdges;  
+            StoreBlockOutline(pLeader, MergedOuterEdges);
             m_BlockRenderStates[pLeader] = CBuilderBlock::RENDER_AS_LEADER;  
             pLeader->SetStateAsLeader(MergedOuterEdges);  
               
@@ -1585,6 +1650,14 @@ void CGameControllerBuilder::ForceDisableBuildTools(int ClientId)
 	ClearPlayerPreviewEntities(ClientId);
 }
 
+bool CGameControllerBuilder::ShouldSkipEntityClipForBlockSnap(CBuilderBlock *pBlock, int SnappingClient)
+{
+	if(!pBlock)
+		return false;
+	return m_BlockOutlines.find(pBlock) != m_BlockOutlines.end() &&
+		!IsOutlineBoundsClipped(pBlock, SnappingClient);
+}
+
 bool CGameControllerBuilder::GetBlockRenderForSnap(CBuilderBlock *pBlock, int SnappingClient, std::vector<std::pair<vec2, vec2>> &OutEdges, bool &OutDrawIndividual)
 {
 	OutEdges.clear();
@@ -1594,7 +1667,15 @@ bool CGameControllerBuilder::GetBlockRenderForSnap(CBuilderBlock *pBlock, int Sn
 	if(it == m_BlockOutlines.end() || it->second.empty())
 		return false;
 
-	OutEdges = it->second;
+	if(IsOutlineBoundsClipped(pBlock, SnappingClient))
+		return true;
+
+	OutEdges.reserve(it->second.size() < 64 ? it->second.size() : 64);
+	for(const auto &Edge : it->second)
+	{
+		if(!NetworkClippedLine(GameServer(), SnappingClient, Edge.first, Edge.second))
+			OutEdges.push_back(Edge);
+	}
 	return true;
 }
 

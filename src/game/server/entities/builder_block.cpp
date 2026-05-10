@@ -104,25 +104,22 @@ CBuilderBlock::~CBuilderBlock()
   
 void CBuilderBlock::Tick()  
 {  
-    // 调用父类Tick处理基础逻辑  
-    CPreviewableEntity::Tick();  
-      
-    // 只有已放置的方块才执行行为逻辑  
-    if(m_State == STATE_PLACED && m_pBehavior)  
-    {  
-        m_pBehavior->OnTick(this, GameWorld());  
-    }  
+    if(m_State == STATE_PREVIEW)
+    {
+        CPreviewableEntity::Tick();
+    }
 } 
   
 void CBuilderBlock::Snap(int SnappingClient)
 {
-    if(NetworkClipped(SnappingClient))
-        return;
-
     CGameControllerBuilder* pCtrl = (CGameControllerBuilder*)GameServer()->m_pController;
+    const bool SkipEntityClip = pCtrl && pCtrl->ShouldSkipEntityClipForBlockSnap(this, SnappingClient);
 
     if(m_State == STATE_PLACED)
     {
+        if(!SkipEntityClip && NetworkClipped(SnappingClient))
+            return;
+
         // 队伍隔离只作用于已放置方块；预览必须始终能让 owner 看见。
         if(pCtrl && !pCtrl->IsBlockVisibleToSnap(SnappingClient, m_Pos, m_OwnerId))
         	return;
@@ -163,6 +160,9 @@ void CBuilderBlock::Snap(int SnappingClient)
     }
     else if(m_State == STATE_PREVIEW)
     {
+        if(NetworkClipped(SnappingClient))
+            return;
+
     	if(m_BlockType == 3)
     		DrawSpeedupArrows(SnappingClient);
     	else
@@ -455,16 +455,8 @@ void CBuilderBlock::SetStateAsMember()
 
 void CBuilderBlock::SetStateAsLeader(const std::vector<std::pair<vec2, vec2>>& Edges)
 {
+    (void)Edges;
     m_RenderState = RENDER_AS_LEADER;
-    // 预分配LaserIds以匹配边数
-    size_t needed = Edges.size();
-    while(m_LaserIds.size() < needed)
-        m_LaserIds.push_back(Server()->SnapNewId());
-    while(m_LaserIds.size() > needed)
-    {
-        Server()->SnapFreeId(m_LaserIds.back());
-        m_LaserIds.pop_back();
-    }
 }
 void CBuilderBlock::DrawCustomOutline(int SnappingClient, const std::vector<std::pair<vec2, vec2>>& edges)
 {    

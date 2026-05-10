@@ -68,6 +68,7 @@ protected:
 
     // 轮廓数据统一管理
     std::unordered_map<CBuilderBlock*, std::vector<std::pair<vec2, vec2>>> m_BlockOutlines;
+    std::unordered_map<CBuilderBlock*, std::pair<vec2, vec2>> m_BlockOutlineBounds;
     std::unordered_map<CBuilderBlock*, int> m_BlockRenderStates;
 
     // 增量更新系统 - GroupId方案
@@ -85,7 +86,7 @@ protected:
 
 
     // 分帧处理常量 (Phase 6)
-    static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 32;
+    static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 2;
 
 
 
@@ -127,6 +128,7 @@ public:
 
 	virtual bool IsBlockVisibleTo(int BlockOwnerId, int SnappingClient);
 	virtual bool IsBlockVisibleToSnap(int SnappingClient, vec2 Pos, int BlockOwnerId) { return IsBlockVisibleTo(BlockOwnerId, SnappingClient); }
+	virtual bool ShouldSkipEntityClipForBlockSnap(CBuilderBlock *pBlock, int SnappingClient);
 	virtual bool GetBlockRenderForSnap(CBuilderBlock *pBlock, int SnappingClient, std::vector<std::pair<vec2, vec2>> &OutEdges, bool &OutDrawIndividual);
 	virtual bool CanPlaceBlockAt(vec2 Pos, int ClientId) const { return true; }
 	virtual bool CanOverrideExistingBlock(vec2 GridPos, int ClientId) { return false; }
@@ -162,6 +164,8 @@ public:
     void InvalidateBlockGroup(CBuilderBlock* pBlock);  
     std::set<CBuilderBlock*> FindConnectedGroup(CBuilderBlock* pStartBlock);  
     void ApplyGroupRenderState(const std::set<CBuilderBlock*>& Group);
+    void StoreBlockOutline(CBuilderBlock *pLeader, const std::vector<std::pair<vec2, vec2>> &Edges);
+    bool IsOutlineBoundsClipped(CBuilderBlock *pLeader, int SnappingClient);
     // 新增：门实体管理方法
     void CreateDoorForBlock(CBuilderBlock* pBlock);
     void RemoveDoorForBlock(CBuilderBlock* pBlock);

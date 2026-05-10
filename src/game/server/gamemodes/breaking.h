@@ -61,6 +61,7 @@ public:
 
 	bool IsBlockVisibleTo(int BlockOwnerId, int SnappingClient) override;
 	bool IsBlockVisibleToSnap(int SnappingClient, vec2 Pos, int BlockOwnerId) override;
+	bool ShouldSkipEntityClipForBlockSnap(CBuilderBlock *pBlock, int SnappingClient) override;
 	bool GetBlockRenderForSnap(CBuilderBlock *pBlock, int SnappingClient, std::vector<std::pair<vec2, vec2>> &OutEdges, bool &OutDrawIndividual) override;
 	bool CanPlaceBlockAt(vec2 Pos, int ClientId) const override;
 	bool CanOverrideExistingBlock(vec2 GridPos, int ClientId) override;
