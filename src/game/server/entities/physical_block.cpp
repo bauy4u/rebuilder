@@ -4,6 +4,8 @@
 #include "character.h"
 
 #include <algorithm>
+#include <box2d/box2d.h>
+#include <cstdint>
 #include <cmath>
 #include <game/gamecore.h>
 #include <game/generated/protocol.h>
@@ -996,22 +998,100 @@ void CPhysicalBlock::ResolveStaticBuilderCollisions()
 
 void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 {
-	for(int SolverIteration = 0; SolverIteration < 3; SolverIteration++)
-	{
-		bool ResolvedAny = false;
-		for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
-			pEnt; pEnt = pEnt->TypeNext())
-		{
-			CPhysicalBlock *pOther = dynamic_cast<CPhysicalBlock *>(pEnt);
-			if(!pOther || pOther == this || pOther->IsMarkedForDestroy())
-				continue;
-			if(pOther->GetId() < GetId())
-				continue;
+	static int s_LastBox2DSolveTick = -1;
+	if(s_LastBox2DSolveTick == Server()->Tick())
+		return;
+	s_LastBox2DSolveTick = Server()->Tick();
 
-			ResolvedAny |= ResolveObb(pOther->m_Pos, pOther->m_Size, pOther->m_Angle, pOther->m_Vel, pOther->m_AngularVel, pOther);
+	struct SBlockBody
+	{
+		CPhysicalBlock *m_pBlock;
+		b2Body *m_pBody;
+		vec2 m_StartPos;
+		vec2 m_StartVel;
+		float m_StartAngle;
+		float m_StartAngularVel;
+	};
+
+	std::vector<SBlockBody> vBodies;
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
+		if(!pBlock || pBlock->IsMarkedForDestroy())
+			continue;
+		vBodies.push_back({pBlock, nullptr, pBlock->m_Pos, pBlock->m_Vel, pBlock->m_Angle, pBlock->m_AngularVel});
+	}
+	if(vBodies.size() < 2)
+		return;
+
+	static constexpr float PhysScale = 32.0f;
+	static constexpr float InvPhysScale = 1.0f / PhysScale;
+	b2World World(b2Vec2(0.0f, 0.0f));
+	World.SetAllowSleeping(false);
+
+	for(SBlockBody &BodyData : vBodies)
+	{
+		CPhysicalBlock *pBlock = BodyData.m_pBlock;
+		b2BodyDef BodyDef;
+		BodyDef.type = b2_dynamicBody;
+		BodyDef.position.Set(pBlock->m_Pos.x * InvPhysScale, pBlock->m_Pos.y * InvPhysScale);
+		BodyDef.angle = pBlock->m_Angle;
+		BodyDef.linearVelocity.Set(pBlock->m_Vel.x * InvPhysScale, pBlock->m_Vel.y * InvPhysScale);
+		BodyDef.angularVelocity = pBlock->m_AngularVel;
+		BodyDef.linearDamping = 0.0f;
+		BodyDef.angularDamping = 0.02f;
+		BodyDef.bullet = true;
+		BodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pBlock);
+		BodyData.m_pBody = World.CreateBody(&BodyDef);
+
+		for(vec2 Cell : pBlock->m_vLocalCells)
+		{
+			b2PolygonShape Shape;
+			Shape.SetAsBox(0.48f, 0.48f, b2Vec2(Cell.x * InvPhysScale, Cell.y * InvPhysScale), 0.0f);
+
+			b2FixtureDef FixtureDef;
+			FixtureDef.shape = &Shape;
+			FixtureDef.density = 1.0f;
+			FixtureDef.friction = 0.45f;
+			FixtureDef.restitution = 0.18f;
+			BodyData.m_pBody->CreateFixture(&FixtureDef);
 		}
-		if(!ResolvedAny)
-			break;
+	}
+
+	static constexpr float TimeStep = 1.0f;
+	World.Step(TimeStep, 8, 3);
+
+	for(SBlockBody &BodyData : vBodies)
+	{
+		CPhysicalBlock *pBlock = BodyData.m_pBlock;
+		if(!pBlock || pBlock->IsMarkedForDestroy() || !BodyData.m_pBody)
+			continue;
+
+		const b2Vec2 BodyPos = BodyData.m_pBody->GetPosition();
+		const b2Vec2 BodyVel = BodyData.m_pBody->GetLinearVelocity();
+		const vec2 FreeMotion = BodyData.m_StartVel * TimeStep;
+		const float FreeRotation = BodyData.m_StartAngularVel * TimeStep;
+		const vec2 SolvedPos = vec2(BodyPos.x * PhysScale, BodyPos.y * PhysScale) - FreeMotion;
+		const float SolvedAngle = BodyData.m_pBody->GetAngle() - FreeRotation;
+
+		if(!pBlock->MapBlockedAt(SolvedPos, SolvedAngle))
+		{
+			pBlock->m_Pos = SolvedPos;
+			pBlock->m_Angle = SolvedAngle;
+		}
+		else
+		{
+			pBlock->m_Vel *= 0.55f;
+			pBlock->m_AngularVel *= 0.55f;
+		}
+
+		pBlock->m_Vel = vec2(BodyVel.x * PhysScale, BodyVel.y * PhysScale);
+		pBlock->m_AngularVel = BodyData.m_pBody->GetAngularVelocity();
+		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
+		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
+		pBlock->m_AngularVel = std::clamp(pBlock->m_AngularVel, -0.25f, 0.25f);
+		pBlock->UpdateMapContacts();
 	}
 }
 
