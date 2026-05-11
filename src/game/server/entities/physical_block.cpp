@@ -522,34 +522,12 @@ void CPhysicalBlock::Tick()
 	ApplyBuilderSpeedups();
 	m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
 	m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
-
-	bool Grounded = false;
-	MoveBody(&Grounded);
-	const float NewAngle = m_Angle + m_AngularVel;
-	if(!MapBlockedAt(m_Pos, NewAngle))
-	{
-		m_Angle = NewAngle;
-	}
-	else
-	{
-		m_AngularVel *= 0.18f;
-	}
-	UpdateMapContacts();
-	if(Grounded || m_Grounded)
-	{
-		ApplySupportTorque();
-		m_Vel.x *= 0.94f;
-		m_AngularVel *= 0.96f;
-		if(absolute(m_AngularVel) < 0.015f)
-			StabilizeRotation(0.035f);
-	}
-	else
-	{
-		m_AngularVel *= 0.985f;
-		if(m_BlockedLeft || m_BlockedRight || m_BlockedUp)
-			StabilizeRotation(0.045f);
-	}
+	m_AngularVel *= 0.992f;
 	m_AngularVel = std::clamp(m_AngularVel, -0.25f, 0.25f);
+	m_Grounded = false;
+	m_BlockedLeft = false;
+	m_BlockedRight = false;
+	m_BlockedUp = false;
 
 	if(GameLayerClipped(m_Pos))
 		Reset();
@@ -558,7 +536,6 @@ void CPhysicalBlock::Tick()
 void CPhysicalBlock::TickDeferred()
 {
 	ResolvePhysicalBlockCollisions();
-	ResolveCharacterCollisions();
 }
 
 static float Cross(vec2 A, vec2 B)
@@ -1032,12 +1009,11 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	for(SBlockBody &BodyData : vBodies)
 	{
 		CPhysicalBlock *pBlock = BodyData.m_pBlock;
-		const vec2 ActualDelta = pBlock->m_Pos - pBlock->m_PrevPos;
-		const float ActualAngleDelta = NormalizeRadians(pBlock->m_Angle - pBlock->m_PrevAngle);
-		const vec2 SweepMin(minimum(pBlock->m_Pos.x, pBlock->m_PrevPos.x) - pBlock->m_Size.x - 64.0f,
-			minimum(pBlock->m_Pos.y, pBlock->m_PrevPos.y) - pBlock->m_Size.y - 64.0f);
-		const vec2 SweepMax(maximum(pBlock->m_Pos.x, pBlock->m_PrevPos.x) + pBlock->m_Size.x + 64.0f,
-			maximum(pBlock->m_Pos.y, pBlock->m_PrevPos.y) + pBlock->m_Size.y + 64.0f);
+		const vec2 PredictedPos = pBlock->m_Pos + pBlock->m_Vel;
+		const vec2 SweepMin(minimum(pBlock->m_Pos.x, PredictedPos.x) - pBlock->m_Size.x - 64.0f,
+			minimum(pBlock->m_Pos.y, PredictedPos.y) - pBlock->m_Size.y - 64.0f);
+		const vec2 SweepMax(maximum(pBlock->m_Pos.x, PredictedPos.x) + pBlock->m_Size.x + 64.0f,
+			maximum(pBlock->m_Pos.y, PredictedPos.y) + pBlock->m_Size.y + 64.0f);
 		BoundsMin.x = minimum(BoundsMin.x, SweepMin.x);
 		BoundsMin.y = minimum(BoundsMin.y, SweepMin.y);
 		BoundsMax.x = maximum(BoundsMax.x, SweepMax.x);
@@ -1045,10 +1021,10 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 
 		b2BodyDef BodyDef;
 		BodyDef.type = b2_dynamicBody;
-		BodyDef.position.Set(pBlock->m_PrevPos.x * InvPhysScale, pBlock->m_PrevPos.y * InvPhysScale);
-		BodyDef.angle = pBlock->m_PrevAngle;
-		BodyDef.linearVelocity.Set(ActualDelta.x * InvPhysScale, ActualDelta.y * InvPhysScale);
-		BodyDef.angularVelocity = ActualAngleDelta;
+		BodyDef.position.Set(pBlock->m_Pos.x * InvPhysScale, pBlock->m_Pos.y * InvPhysScale);
+		BodyDef.angle = pBlock->m_Angle;
+		BodyDef.linearVelocity.Set(pBlock->m_Vel.x * InvPhysScale, pBlock->m_Vel.y * InvPhysScale);
+		BodyDef.angularVelocity = pBlock->m_AngularVel;
 		BodyDef.linearDamping = 0.0f;
 		BodyDef.angularDamping = 0.02f;
 		BodyDef.bullet = true;
@@ -1084,6 +1060,9 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				CBuilderBlock *pBlock = pController->GetBlockAtGrid(Gx, Gy);
 				if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
 					continue;
+				const int VisibilityClient = vBodies[0].m_pBlock->m_OwnerId >= 0 && vBodies[0].m_pBlock->m_OwnerId < MAX_CLIENTS ? vBodies[0].m_pBlock->m_OwnerId : SERVER_DEMO_CLIENT;
+				if(!pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient))
+					continue;
 				vpStaticBlocks.insert(pBlock);
 			}
 		}
@@ -1108,7 +1087,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	static constexpr int SubSteps = 4;
 	static constexpr float TimeStep = 1.0f / (float)SubSteps;
 	for(int i = 0; i < SubSteps; i++)
-		World.Step(TimeStep, 10, 4);
+		World.Step(TimeStep, 12, 8);
 
 	for(SBlockBody &BodyData : vBodies)
 	{
@@ -1121,23 +1100,20 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		const vec2 SolvedPos = vec2(BodyPos.x * PhysScale, BodyPos.y * PhysScale);
 		const float SolvedAngle = BodyData.m_pBody->GetAngle();
 
-		if(!pBlock->MapBlockedAt(SolvedPos, SolvedAngle))
-		{
-			pBlock->m_Pos = SolvedPos;
-			pBlock->m_Angle = SolvedAngle;
-		}
-		else
-		{
-			pBlock->m_Vel *= 0.55f;
-			pBlock->m_AngularVel *= 0.55f;
-		}
+		pBlock->m_Pos = SolvedPos;
+		pBlock->m_Angle = SolvedAngle;
 
 		pBlock->m_Vel = vec2(BodyVel.x * PhysScale, BodyVel.y * PhysScale);
 		pBlock->m_AngularVel = BodyData.m_pBody->GetAngularVelocity();
 		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
 		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
 		pBlock->m_AngularVel = std::clamp(pBlock->m_AngularVel, -0.25f, 0.25f);
-		pBlock->UpdateMapContacts();
+		pBlock->m_Grounded = false;
+		pBlock->m_BlockedLeft = false;
+		pBlock->m_BlockedRight = false;
+		pBlock->m_BlockedUp = false;
+		if(pBlock->GameLayerClipped(pBlock->m_Pos))
+			pBlock->Reset();
 	}
 }
 
