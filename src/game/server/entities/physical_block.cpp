@@ -1030,17 +1030,65 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		BodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pBlock);
 		BodyData.m_pBody = World.CreateBody(&BodyDef);
 
-		for(vec2 Cell : pBlock->m_vLocalCells)
-		{
-			b2PolygonShape Shape;
-			Shape.SetAsBox(0.5f, 0.5f, b2Vec2(Cell.x * InvPhysScale, Cell.y * InvPhysScale), 0.0f);
+		std::vector<vec2> vFixtureCells = pBlock->m_vLocalCells;
+		std::sort(vFixtureCells.begin(), vFixtureCells.end(), [](const vec2 &A, const vec2 &B) {
+			if(absolute(A.y - B.y) > 0.1f)
+				return A.y < B.y;
+			return A.x < B.x;
+		});
 
-			b2FixtureDef FixtureDef;
-			FixtureDef.shape = &Shape;
-			FixtureDef.density = 1.0f;
-			FixtureDef.friction = 0.62f;
-			FixtureDef.restitution = 0.0f;
-			BodyData.m_pBody->CreateFixture(&FixtureDef);
+		for(size_t i = 0; i < vFixtureCells.size();)
+		{
+			const float RowY = vFixtureCells[i].y;
+			size_t RowEnd = i + 1;
+			while(RowEnd < vFixtureCells.size() && absolute(vFixtureCells[RowEnd].y - RowY) <= 0.1f)
+				RowEnd++;
+
+			for(size_t RunStart = i; RunStart < RowEnd;)
+			{
+				size_t RunEnd = RunStart;
+				while(RunEnd + 1 < RowEnd && absolute(vFixtureCells[RunEnd + 1].x - vFixtureCells[RunEnd].x - 32.0f) <= 0.1f)
+					RunEnd++;
+
+				const float StartX = vFixtureCells[RunStart].x;
+				const float EndX = vFixtureCells[RunEnd].x;
+				const float Width = (EndX - StartX + 32.0f) * InvPhysScale;
+				const float CenterX = (StartX + EndX) * 0.5f * InvPhysScale;
+				const float CenterY = RowY * InvPhysScale;
+
+				b2PolygonShape Shape;
+				const float HalfWidth = Width * 0.5f;
+				const float HalfHeight = 0.5f;
+				const float Bevel = minimum(0.06f, minimum(HalfWidth, HalfHeight) * 0.25f);
+				if(HalfWidth > Bevel + 0.01f && HalfHeight > Bevel + 0.01f)
+				{
+					b2Vec2 aVerts[8] = {
+						b2Vec2(CenterX - HalfWidth + Bevel, CenterY - HalfHeight),
+						b2Vec2(CenterX + HalfWidth - Bevel, CenterY - HalfHeight),
+						b2Vec2(CenterX + HalfWidth, CenterY - HalfHeight + Bevel),
+						b2Vec2(CenterX + HalfWidth, CenterY + HalfHeight - Bevel),
+						b2Vec2(CenterX + HalfWidth - Bevel, CenterY + HalfHeight),
+						b2Vec2(CenterX - HalfWidth + Bevel, CenterY + HalfHeight),
+						b2Vec2(CenterX - HalfWidth, CenterY + HalfHeight - Bevel),
+						b2Vec2(CenterX - HalfWidth, CenterY - HalfHeight + Bevel)};
+					Shape.Set(aVerts, 8);
+				}
+				else
+				{
+					Shape.SetAsBox(HalfWidth, HalfHeight, b2Vec2(CenterX, CenterY), 0.0f);
+				}
+
+				b2FixtureDef FixtureDef;
+				FixtureDef.shape = &Shape;
+				FixtureDef.density = 1.0f;
+				FixtureDef.friction = 0.52f;
+				FixtureDef.restitution = 0.0f;
+				BodyData.m_pBody->CreateFixture(&FixtureDef);
+
+				RunStart = RunEnd + 1;
+			}
+
+			i = RowEnd;
 		}
 	}
 
@@ -1128,7 +1176,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			}
 			b2FixtureDef FixtureDef;
 			FixtureDef.shape = &Shape;
-			FixtureDef.friction = 0.74f;
+			FixtureDef.friction = 0.58f;
 			FixtureDef.restitution = 0.0f;
 			pBody->CreateFixture(&FixtureDef);
 		}
