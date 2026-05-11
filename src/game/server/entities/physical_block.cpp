@@ -1234,7 +1234,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		b2FixtureDef FixtureDef;
 		FixtureDef.shape = &Shape;
 		FixtureDef.density = 1.0f;
-		FixtureDef.friction = 0.25f;
+		FixtureDef.friction = 0.03f;
 		FixtureDef.restitution = 0.0f;
 		CharData.m_pBody->CreateFixture(&FixtureDef);
 	}
@@ -1266,6 +1266,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		CPhysicalBlock *pBlockA = dynamic_cast<CPhysicalBlock *>(pEntityA);
 		CPhysicalBlock *pBlockB = dynamic_cast<CPhysicalBlock *>(pEntityB);
 		CCharacter *pChar = pCharA ? pCharA : pCharB;
+		CPhysicalBlock *pBlock = pBlockA ? pBlockA : pBlockB;
 		if(!pChar)
 			continue;
 		const bool HasBlockContact = (pCharA && pBlockB) || (pCharB && pBlockA);
@@ -1281,9 +1282,40 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		pContact->GetWorldManifold(&WorldManifold);
 		const b2Vec2 Normal = WorldManifold.normal;
 		const b2Vec2 NormalOnChar = pCharA ? b2Vec2(-Normal.x, -Normal.y) : Normal;
+		const vec2 CharNormal(NormalOnChar.x, NormalOnChar.y);
 		pCharData->m_BlockNormal += vec2(NormalOnChar.x, NormalOnChar.y);
 		if(NormalOnChar.y < -0.45f && absolute(NormalOnChar.y) > absolute(NormalOnChar.x))
 			pCharData->m_SupportedByBlock = true;
+
+		b2Body *pBlockBody = pBlockA ? pBodyA : pBodyB;
+		if(pBlock && pBlockBody)
+		{
+			b2Vec2 BlockVel = pBlockBody->GetLinearVelocity();
+			const vec2 BlockVelPx(BlockVel.x * PhysScale, BlockVel.y * PhysScale);
+			const vec2 CharVel = pChar->Core()->m_Vel;
+			if(absolute(CharNormal.x) > absolute(CharNormal.y) * 1.2f)
+			{
+				const vec2 PushDir = -CharNormal;
+				const float RelativePush = dot(CharVel - BlockVelPx, PushDir);
+				if(RelativePush > 0.5f)
+				{
+					const float MassScale = maximum(std::sqrt(maximum(pBlockBody->GetMass(), 1.0f)), 1.0f);
+					const float PushAmount = minimum(RelativePush * 0.18f / MassScale, 4.5f);
+					BlockVel.x += PushDir.x * PushAmount * InvPhysScale;
+					BlockVel.y += PushDir.y * PushAmount * InvPhysScale;
+					pBlockBody->SetLinearVelocity(BlockVel);
+				}
+			}
+			else if(CharNormal.y < -0.45f)
+			{
+				const float AddedX = BlockVel.x - pBlock->m_Vel.x * InvPhysScale;
+				if(absolute(AddedX) > 0.001f && AddedX * CharVel.x > 0.0f)
+				{
+					BlockVel.x -= AddedX * 0.72f;
+					pBlockBody->SetLinearVelocity(BlockVel);
+				}
+			}
+		}
 	}
 
 	for(SBlockBody &BodyData : vBodies)
