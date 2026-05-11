@@ -1007,10 +1007,6 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	{
 		CPhysicalBlock *m_pBlock;
 		b2Body *m_pBody;
-		vec2 m_StartPos;
-		vec2 m_StartVel;
-		float m_StartAngle;
-		float m_StartAngularVel;
 	};
 
 	std::vector<SBlockBody> vBodies;
@@ -1020,7 +1016,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
 		if(!pBlock || pBlock->IsMarkedForDestroy())
 			continue;
-		vBodies.push_back({pBlock, nullptr, pBlock->m_Pos, pBlock->m_Vel, pBlock->m_Angle, pBlock->m_AngularVel});
+		vBodies.push_back({pBlock, nullptr});
 	}
 	if(vBodies.size() < 2)
 		return;
@@ -1033,12 +1029,14 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	for(SBlockBody &BodyData : vBodies)
 	{
 		CPhysicalBlock *pBlock = BodyData.m_pBlock;
+		const vec2 ActualDelta = pBlock->m_Pos - pBlock->m_PrevPos;
+		const float ActualAngleDelta = NormalizeRadians(pBlock->m_Angle - pBlock->m_PrevAngle);
 		b2BodyDef BodyDef;
 		BodyDef.type = b2_dynamicBody;
-		BodyDef.position.Set(pBlock->m_Pos.x * InvPhysScale, pBlock->m_Pos.y * InvPhysScale);
-		BodyDef.angle = pBlock->m_Angle;
-		BodyDef.linearVelocity.Set(pBlock->m_Vel.x * InvPhysScale, pBlock->m_Vel.y * InvPhysScale);
-		BodyDef.angularVelocity = pBlock->m_AngularVel;
+		BodyDef.position.Set(pBlock->m_PrevPos.x * InvPhysScale, pBlock->m_PrevPos.y * InvPhysScale);
+		BodyDef.angle = pBlock->m_PrevAngle;
+		BodyDef.linearVelocity.Set(ActualDelta.x * InvPhysScale, ActualDelta.y * InvPhysScale);
+		BodyDef.angularVelocity = ActualAngleDelta;
 		BodyDef.linearDamping = 0.0f;
 		BodyDef.angularDamping = 0.02f;
 		BodyDef.bullet = true;
@@ -1048,7 +1046,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		for(vec2 Cell : pBlock->m_vLocalCells)
 		{
 			b2PolygonShape Shape;
-			Shape.SetAsBox(0.48f, 0.48f, b2Vec2(Cell.x * InvPhysScale, Cell.y * InvPhysScale), 0.0f);
+			Shape.SetAsBox(0.505f, 0.505f, b2Vec2(Cell.x * InvPhysScale, Cell.y * InvPhysScale), 0.0f);
 
 			b2FixtureDef FixtureDef;
 			FixtureDef.shape = &Shape;
@@ -1059,8 +1057,10 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		}
 	}
 
-	static constexpr float TimeStep = 1.0f;
-	World.Step(TimeStep, 8, 3);
+	static constexpr int SubSteps = 4;
+	static constexpr float TimeStep = 1.0f / (float)SubSteps;
+	for(int i = 0; i < SubSteps; i++)
+		World.Step(TimeStep, 10, 4);
 
 	for(SBlockBody &BodyData : vBodies)
 	{
@@ -1070,10 +1070,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 
 		const b2Vec2 BodyPos = BodyData.m_pBody->GetPosition();
 		const b2Vec2 BodyVel = BodyData.m_pBody->GetLinearVelocity();
-		const vec2 FreeMotion = BodyData.m_StartVel * TimeStep;
-		const float FreeRotation = BodyData.m_StartAngularVel * TimeStep;
-		const vec2 SolvedPos = vec2(BodyPos.x * PhysScale, BodyPos.y * PhysScale) - FreeMotion;
-		const float SolvedAngle = BodyData.m_pBody->GetAngle() - FreeRotation;
+		const vec2 SolvedPos = vec2(BodyPos.x * PhysScale, BodyPos.y * PhysScale);
+		const float SolvedAngle = BodyData.m_pBody->GetAngle();
 
 		if(!pBlock->MapBlockedAt(SolvedPos, SolvedAngle))
 		{
