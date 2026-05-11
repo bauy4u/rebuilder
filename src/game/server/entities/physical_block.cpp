@@ -1106,10 +1106,29 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			b2Body *pBody = World.CreateBody(&BodyDef);
 
 			b2PolygonShape Shape;
-			Shape.SetAsBox(RunWidth * 0.5f, 0.5f);
+			const float HalfWidth = RunWidth * 0.5f;
+			const float HalfHeight = 0.5f;
+			const float Bevel = minimum(0.10f, minimum(HalfWidth, HalfHeight) * 0.35f);
+			if(HalfWidth > Bevel + 0.01f && HalfHeight > Bevel + 0.01f)
+			{
+				b2Vec2 aVerts[8] = {
+					b2Vec2(-HalfWidth + Bevel, -HalfHeight),
+					b2Vec2(HalfWidth - Bevel, -HalfHeight),
+					b2Vec2(HalfWidth, -HalfHeight + Bevel),
+					b2Vec2(HalfWidth, HalfHeight - Bevel),
+					b2Vec2(HalfWidth - Bevel, HalfHeight),
+					b2Vec2(-HalfWidth + Bevel, HalfHeight),
+					b2Vec2(-HalfWidth, HalfHeight - Bevel),
+					b2Vec2(-HalfWidth, -HalfHeight + Bevel)};
+				Shape.Set(aVerts, 8);
+			}
+			else
+			{
+				Shape.SetAsBox(HalfWidth, HalfHeight);
+			}
 			b2FixtureDef FixtureDef;
 			FixtureDef.shape = &Shape;
-			FixtureDef.friction = 0.68f;
+			FixtureDef.friction = 0.74f;
 			FixtureDef.restitution = 0.0f;
 			pBody->CreateFixture(&FixtureDef);
 		}
@@ -1138,7 +1157,9 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		pBlock->m_AngularVel = BodyData.m_pBody->GetAngularVelocity();
 		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
 		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
-		pBlock->m_AngularVel = std::clamp(pBlock->m_AngularVel, -0.18f, 0.18f);
+		if(absolute(pBlock->m_AngularVel) > 0.14f && length(pBlock->m_Vel) > 18.0f)
+			pBlock->m_AngularVel *= 0.82f;
+		pBlock->m_AngularVel = std::clamp(pBlock->m_AngularVel, -0.16f, 0.16f);
 		pBlock->m_Grounded = false;
 		pBlock->m_BlockedLeft = false;
 		pBlock->m_BlockedRight = false;
