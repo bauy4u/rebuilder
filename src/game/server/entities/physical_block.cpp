@@ -7,6 +7,7 @@
 #include <box2d/box2d.h>
 #include <cstdint>
 #include <cmath>
+#include <unordered_map>
 #include <game/gamecore.h>
 #include <game/generated/protocol.h>
 #include <game/mapitems.h>
@@ -995,6 +996,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	};
 
 	std::vector<SBlockBody> vBodies;
+	vBodies.reserve(64);
 	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
 		pEnt; pEnt = pEnt->TypeNext())
 	{
@@ -1204,6 +1206,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	}
 
 	std::vector<SCharacterBody> vCharacterBodies;
+	vCharacterBodies.reserve(MAX_CLIENTS);
 	const vec2 CharBoundsMin = BoundsMin - vec2(96.0f, 96.0f);
 	const vec2 CharBoundsMax = BoundsMax + vec2(96.0f, 96.0f);
 	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
@@ -1216,6 +1219,11 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			continue;
 		vCharacterBodies.push_back({pChar, nullptr, false, false, vec2(0.0f, 0.0f)});
 	}
+
+	std::unordered_map<CCharacter *, SCharacterBody *> CharacterBodyByEntity;
+	CharacterBodyByEntity.reserve(vCharacterBodies.size());
+	for(SCharacterBody &CharData : vCharacterBodies)
+		CharacterBodyByEntity.emplace(CharData.m_pChar, &CharData);
 
 	for(SCharacterBody &CharData : vCharacterBodies)
 	{
@@ -1244,15 +1252,6 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	for(int i = 0; i < SubSteps; i++)
 		World.Step(TimeStep, 12, 8);
 
-	auto FindCharacterBody = [&vCharacterBodies](CCharacter *pChar) -> SCharacterBody * {
-		for(SCharacterBody &CharData : vCharacterBodies)
-		{
-			if(CharData.m_pChar == pChar)
-				return &CharData;
-		}
-		return nullptr;
-	};
-
 	for(b2Contact *pContact = World.GetContactList(); pContact; pContact = pContact->GetNext())
 	{
 		if(!pContact->IsTouching())
@@ -1273,9 +1272,10 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		if(!HasBlockContact)
 			continue;
 
-		SCharacterBody *pCharData = FindCharacterBody(pChar);
-		if(!pCharData)
+		auto CharBodyIt = CharacterBodyByEntity.find(pChar);
+		if(CharBodyIt == CharacterBodyByEntity.end())
 			continue;
+		SCharacterBody *pCharData = CharBodyIt->second;
 		pCharData->m_HasBlockContact = true;
 
 		b2WorldManifold WorldManifold;
