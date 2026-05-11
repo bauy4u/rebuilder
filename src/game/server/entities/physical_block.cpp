@@ -7,6 +7,7 @@
 #include <box2d/box2d.h>
 #include <cstdint>
 #include <cmath>
+#include <set>
 #include <game/gamecore.h>
 #include <game/generated/protocol.h>
 #include <game/mapitems.h>
@@ -1018,7 +1019,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			continue;
 		vBodies.push_back({pBlock, nullptr});
 	}
-	if(vBodies.size() < 2)
+	if(vBodies.empty())
 		return;
 
 	static constexpr float PhysScale = 32.0f;
@@ -1026,11 +1027,22 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	b2World World(b2Vec2(0.0f, 0.0f));
 	World.SetAllowSleeping(false);
 
+	vec2 BoundsMin(10000000.0f, 10000000.0f);
+	vec2 BoundsMax(-10000000.0f, -10000000.0f);
 	for(SBlockBody &BodyData : vBodies)
 	{
 		CPhysicalBlock *pBlock = BodyData.m_pBlock;
 		const vec2 ActualDelta = pBlock->m_Pos - pBlock->m_PrevPos;
 		const float ActualAngleDelta = NormalizeRadians(pBlock->m_Angle - pBlock->m_PrevAngle);
+		const vec2 SweepMin(minimum(pBlock->m_Pos.x, pBlock->m_PrevPos.x) - pBlock->m_Size.x - 64.0f,
+			minimum(pBlock->m_Pos.y, pBlock->m_PrevPos.y) - pBlock->m_Size.y - 64.0f);
+		const vec2 SweepMax(maximum(pBlock->m_Pos.x, pBlock->m_PrevPos.x) + pBlock->m_Size.x + 64.0f,
+			maximum(pBlock->m_Pos.y, pBlock->m_PrevPos.y) + pBlock->m_Size.y + 64.0f);
+		BoundsMin.x = minimum(BoundsMin.x, SweepMin.x);
+		BoundsMin.y = minimum(BoundsMin.y, SweepMin.y);
+		BoundsMax.x = maximum(BoundsMax.x, SweepMax.x);
+		BoundsMax.y = maximum(BoundsMax.y, SweepMax.y);
+
 		b2BodyDef BodyDef;
 		BodyDef.type = b2_dynamicBody;
 		BodyDef.position.Set(pBlock->m_PrevPos.x * InvPhysScale, pBlock->m_PrevPos.y * InvPhysScale);
@@ -1046,7 +1058,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		for(vec2 Cell : pBlock->m_vLocalCells)
 		{
 			b2PolygonShape Shape;
-			Shape.SetAsBox(0.505f, 0.505f, b2Vec2(Cell.x * InvPhysScale, Cell.y * InvPhysScale), 0.0f);
+			Shape.SetAsBox(0.5f, 0.5f, b2Vec2(Cell.x * InvPhysScale, Cell.y * InvPhysScale), 0.0f);
 
 			b2FixtureDef FixtureDef;
 			FixtureDef.shape = &Shape;
@@ -1055,6 +1067,42 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			FixtureDef.restitution = 0.18f;
 			BodyData.m_pBody->CreateFixture(&FixtureDef);
 		}
+	}
+
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+	std::set<CBuilderBlock *> vpStaticBlocks;
+	if(pController)
+	{
+		const int MinGx = (int)floor(BoundsMin.x / 32.0f);
+		const int MaxGx = (int)floor(BoundsMax.x / 32.0f);
+		const int MinGy = (int)floor(BoundsMin.y / 32.0f);
+		const int MaxGy = (int)floor(BoundsMax.y / 32.0f);
+		for(int Gy = MinGy; Gy <= MaxGy; Gy++)
+		{
+			for(int Gx = MinGx; Gx <= MaxGx; Gx++)
+			{
+				CBuilderBlock *pBlock = pController->GetBlockAtGrid(Gx, Gy);
+				if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
+					continue;
+				vpStaticBlocks.insert(pBlock);
+			}
+		}
+	}
+
+	for(CBuilderBlock *pBlock : vpStaticBlocks)
+	{
+		b2BodyDef BodyDef;
+		BodyDef.type = b2_staticBody;
+		BodyDef.position.Set(pBlock->GetPos().x * InvPhysScale, pBlock->GetPos().y * InvPhysScale);
+		b2Body *pBody = World.CreateBody(&BodyDef);
+
+		b2PolygonShape Shape;
+		Shape.SetAsBox(0.5f, 0.5f);
+		b2FixtureDef FixtureDef;
+		FixtureDef.shape = &Shape;
+		FixtureDef.friction = 0.55f;
+		FixtureDef.restitution = 0.05f;
+		pBody->CreateFixture(&FixtureDef);
 	}
 
 	static constexpr int SubSteps = 4;
