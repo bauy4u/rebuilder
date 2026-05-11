@@ -1012,6 +1012,10 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 
 	static constexpr float PhysScale = 32.0f;
 	static constexpr float InvPhysScale = 1.0f / PhysScale;
+	static constexpr uint16_t Box2DCategoryBlockSolver = 0x0001;
+	static constexpr uint16_t Box2DCategoryStatic = 0x0002;
+	static constexpr uint16_t Box2DCategoryCharacter = 0x0004;
+	static constexpr uint16_t Box2DCategoryBlockCharacter = 0x0008;
 	b2World World(b2Vec2(0.0f, 0.0f));
 	World.SetAllowSleeping(false);
 
@@ -1095,7 +1099,24 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				FixtureDef.density = 1.0f;
 				FixtureDef.friction = 0.52f;
 				FixtureDef.restitution = 0.0f;
+				FixtureDef.filter.categoryBits = Box2DCategoryBlockSolver;
+				FixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryStatic;
 				BodyData.m_pBody->CreateFixture(&FixtureDef);
+
+				// Character contacts use a fuller shape so tees cannot slip through visual block corners.
+				b2PolygonShape CharacterShape;
+				const float CharacterHalfWidth = maximum(Width * 0.5f - 0.01f, 0.05f);
+				const float CharacterHalfHeight = 0.49f;
+				CharacterShape.SetAsBox(CharacterHalfWidth, CharacterHalfHeight, b2Vec2(CenterX, CenterY), 0.0f);
+
+				b2FixtureDef CharacterFixtureDef;
+				CharacterFixtureDef.shape = &CharacterShape;
+				CharacterFixtureDef.density = 0.0f;
+				CharacterFixtureDef.friction = 0.03f;
+				CharacterFixtureDef.restitution = 0.0f;
+				CharacterFixtureDef.filter.categoryBits = Box2DCategoryBlockCharacter;
+				CharacterFixtureDef.filter.maskBits = Box2DCategoryCharacter;
+				BodyData.m_pBody->CreateFixture(&CharacterFixtureDef);
 
 				RunStart = RunEnd + 1;
 			}
@@ -1203,6 +1224,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			FixtureDef.shape = &Shape;
 			FixtureDef.friction = 0.58f;
 			FixtureDef.restitution = 0.0f;
+			FixtureDef.filter.categoryBits = Box2DCategoryStatic;
+			FixtureDef.filter.maskBits = Box2DCategoryBlockSolver;
 			pBody->CreateFixture(&FixtureDef);
 		}
 	}
@@ -1246,6 +1269,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		FixtureDef.density = 1.0f;
 		FixtureDef.friction = 0.03f;
 		FixtureDef.restitution = 0.0f;
+		FixtureDef.filter.categoryBits = Box2DCategoryCharacter;
+		FixtureDef.filter.maskBits = Box2DCategoryBlockCharacter;
 		CharData.m_pBody->CreateFixture(&FixtureDef);
 	}
 
