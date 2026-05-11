@@ -19,6 +19,7 @@ static float Cross(vec2 A, vec2 B);
 static vec2 RotateVector(vec2 Local, float Angle);
 static vec2 ClosestPointOnSegment(vec2 Point, vec2 A, vec2 B, float *pT = nullptr);
 static bool IntersectSegments(vec2 A, vec2 B, vec2 C, vec2 D, float *pT);
+static constexpr float PHYSICAL_BLOCK_FIXTURE_SKIN = 0.04f;
 
 CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int BlockType) :
 	CPhysicalBlock(pGameWorld, Pos, OwnerId, BlockType, std::vector<vec2>{vec2(0.0f, 0.0f)})
@@ -758,7 +759,8 @@ void CPhysicalBlock::ApplyBuilderSpeedups()
 			bool TouchingBody = false;
 			for(vec2 Cell : m_vLocalCells)
 			{
-				if(distance(pBlock->GetPos(), m_Pos + RotateLocal(Cell)) <= 36.0f)
+				const vec2 Local = RotateVector(pBlock->GetPos() - (m_Pos + RotateLocal(Cell)), -m_Angle);
+				if(absolute(Local.x) <= 14.0f && absolute(Local.y) <= 14.0f)
 				{
 					TouchingBody = true;
 					break;
@@ -1067,9 +1069,9 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				const float CenterY = RowY * InvPhysScale;
 
 				b2PolygonShape Shape;
-				const float HalfWidth = Width * 0.5f;
-				const float HalfHeight = 0.5f;
-				const float Bevel = minimum(0.06f, minimum(HalfWidth, HalfHeight) * 0.25f);
+				const float HalfWidth = maximum(Width * 0.5f - PHYSICAL_BLOCK_FIXTURE_SKIN, 0.05f);
+				const float HalfHeight = maximum(0.5f - PHYSICAL_BLOCK_FIXTURE_SKIN, 0.05f);
+				const float Bevel = minimum(0.05f, minimum(HalfWidth, HalfHeight) * 0.25f);
 				if(HalfWidth > Bevel + 0.01f && HalfHeight > Bevel + 0.01f)
 				{
 					b2Vec2 aVerts[8] = {
