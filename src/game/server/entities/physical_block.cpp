@@ -985,6 +985,13 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		CPhysicalBlock *m_pBlock;
 		b2Body *m_pBody;
 	};
+	struct SCharacterBody
+	{
+		CCharacter *m_pChar;
+		b2Body *m_pBody;
+		bool m_HasBlockContact;
+		bool m_SupportedByBlock;
+	};
 
 	std::vector<SBlockBody> vBodies;
 	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
@@ -1195,10 +1202,87 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		}
 	}
 
+	std::vector<SCharacterBody> vCharacterBodies;
+	const vec2 CharBoundsMin = BoundsMin - vec2(96.0f, 96.0f);
+	const vec2 CharBoundsMax = BoundsMax + vec2(96.0f, 96.0f);
+	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+		pChar; pChar = (CCharacter *)pChar->TypeNext())
+	{
+		if(!pChar->IsAlive() || !pChar->GetPlayer())
+			continue;
+		const vec2 CharPos = pChar->GetPos();
+		if(CharPos.x < CharBoundsMin.x || CharPos.x > CharBoundsMax.x || CharPos.y < CharBoundsMin.y || CharPos.y > CharBoundsMax.y)
+			continue;
+		vCharacterBodies.push_back({pChar, nullptr, false, false});
+	}
+
+	for(SCharacterBody &CharData : vCharacterBodies)
+	{
+		CCharacter *pChar = CharData.m_pChar;
+		b2BodyDef BodyDef;
+		BodyDef.type = b2_dynamicBody;
+		BodyDef.position.Set(pChar->GetPos().x * InvPhysScale, pChar->GetPos().y * InvPhysScale);
+		BodyDef.linearVelocity.Set(pChar->Core()->m_Vel.x * InvPhysScale, pChar->Core()->m_Vel.y * InvPhysScale);
+		BodyDef.fixedRotation = true;
+		BodyDef.bullet = true;
+		BodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pChar);
+		CharData.m_pBody = World.CreateBody(&BodyDef);
+
+		b2CircleShape Shape;
+		Shape.m_radius = (CCharacterCore::PhysicalSize() * 0.5f) * InvPhysScale;
+		b2FixtureDef FixtureDef;
+		FixtureDef.shape = &Shape;
+		FixtureDef.density = 1.0f;
+		FixtureDef.friction = 0.25f;
+		FixtureDef.restitution = 0.0f;
+		CharData.m_pBody->CreateFixture(&FixtureDef);
+	}
+
 	static constexpr int SubSteps = 4;
 	static constexpr float TimeStep = 1.0f / (float)SubSteps;
 	for(int i = 0; i < SubSteps; i++)
 		World.Step(TimeStep, 12, 8);
+
+	auto FindCharacterBody = [&vCharacterBodies](CCharacter *pChar) -> SCharacterBody * {
+		for(SCharacterBody &CharData : vCharacterBodies)
+		{
+			if(CharData.m_pChar == pChar)
+				return &CharData;
+		}
+		return nullptr;
+	};
+
+	for(b2Contact *pContact = World.GetContactList(); pContact; pContact = pContact->GetNext())
+	{
+		if(!pContact->IsTouching())
+			continue;
+		b2Body *pBodyA = pContact->GetFixtureA()->GetBody();
+		b2Body *pBodyB = pContact->GetFixtureB()->GetBody();
+		CEntity *pEntityA = reinterpret_cast<CEntity *>(pBodyA->GetUserData().pointer);
+		CEntity *pEntityB = reinterpret_cast<CEntity *>(pBodyB->GetUserData().pointer);
+		CCharacter *pCharA = dynamic_cast<CCharacter *>(pEntityA);
+		CCharacter *pCharB = dynamic_cast<CCharacter *>(pEntityB);
+		CPhysicalBlock *pBlockA = dynamic_cast<CPhysicalBlock *>(pEntityA);
+		CPhysicalBlock *pBlockB = dynamic_cast<CPhysicalBlock *>(pEntityB);
+		CCharacter *pChar = pCharA ? pCharA : pCharB;
+		if(!pChar)
+			continue;
+		const bool HasBlockContact = (pCharA && pBlockB) || (pCharB && pBlockA);
+		if(!HasBlockContact)
+			continue;
+
+		SCharacterBody *pCharData = FindCharacterBody(pChar);
+		if(!pCharData)
+			continue;
+		pCharData->m_HasBlockContact = true;
+
+		b2WorldManifold WorldManifold;
+		pContact->GetWorldManifold(&WorldManifold);
+		const b2Vec2 Normal = WorldManifold.normal;
+		const b2Vec2 NormalOnChar = pCharA ? b2Vec2(-Normal.x, -Normal.y) : Normal;
+		if(NormalOnChar.y < -0.45f && absolute(NormalOnChar.y) > absolute(NormalOnChar.x))
+			pCharData->m_SupportedByBlock = true;
+	}
 
 	for(SBlockBody &BodyData : vBodies)
 	{
@@ -1227,6 +1311,35 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		pBlock->m_BlockedUp = false;
 		if(pBlock->GameLayerClipped(pBlock->m_Pos))
 			pBlock->Reset();
+	}
+
+	for(SCharacterBody &CharData : vCharacterBodies)
+	{
+		CCharacter *pChar = CharData.m_pChar;
+		if(!pChar || !pChar->IsAlive() || !CharData.m_pBody || !CharData.m_HasBlockContact)
+			continue;
+
+		const b2Vec2 BodyPos = CharData.m_pBody->GetPosition();
+		const b2Vec2 BodyVel = CharData.m_pBody->GetLinearVelocity();
+		vec2 SolvedPos(BodyPos.x * PhysScale, BodyPos.y * PhysScale);
+		const vec2 CurrentPos = pChar->GetPos();
+		const vec2 Delta = SolvedPos - CurrentPos;
+		const float DeltaLength = length(Delta);
+		if(DeltaLength > 48.0f)
+			SolvedPos = CurrentPos + Delta * (48.0f / DeltaLength);
+		if(Collision()->TestBox(SolvedPos, CCharacterCore::PhysicalSizeVec2()))
+			continue;
+
+		vec2 SolvedVel(BodyVel.x * PhysScale, BodyVel.y * PhysScale);
+		const vec2 CurrentVel = pChar->Core()->m_Vel;
+		SolvedVel.x = CurrentVel.x + std::clamp(SolvedVel.x - CurrentVel.x, -6.0f, 6.0f);
+		SolvedVel.y = CurrentVel.y + std::clamp(SolvedVel.y - CurrentVel.y, -8.0f, 8.0f);
+
+		pChar->SetPosition(SolvedPos);
+		pChar->m_Pos = SolvedPos;
+		pChar->SetVelocity(SolvedVel);
+		if(CharData.m_SupportedByBlock)
+			pChar->ResetJumps();
 	}
 }
 
