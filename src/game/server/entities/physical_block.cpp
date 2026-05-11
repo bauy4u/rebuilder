@@ -1093,22 +1093,18 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	}
 
 	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
-	int MinGx = 0;
-	int MaxGx = -1;
-	int MinGy = 0;
-	int MaxGy = -1;
-	int GridWidth = 0;
+	int MinGx = (int)floor(BoundsMin.x / 32.0f);
+	int MaxGx = (int)floor(BoundsMax.x / 32.0f);
+	int MinGy = (int)floor(BoundsMin.y / 32.0f);
+	int MaxGy = (int)floor(BoundsMax.y / 32.0f);
+	const int GridWidth = MaxGx - MinGx + 1;
+	const int GridHeight = MaxGy - MinGy + 1;
 	std::vector<unsigned char> vStaticGrid;
+	if(GridWidth > 0 && GridHeight > 0)
+		vStaticGrid.resize((size_t)GridWidth * (size_t)GridHeight, 0);
+
 	if(pController)
 	{
-		MinGx = (int)floor(BoundsMin.x / 32.0f);
-		MaxGx = (int)floor(BoundsMax.x / 32.0f);
-		MinGy = (int)floor(BoundsMin.y / 32.0f);
-		MaxGy = (int)floor(BoundsMax.y / 32.0f);
-		GridWidth = MaxGx - MinGx + 1;
-		const int GridHeight = MaxGy - MinGy + 1;
-		if(GridWidth > 0 && GridHeight > 0)
-			vStaticGrid.resize((size_t)GridWidth * (size_t)GridHeight, 0);
 		const int VisibilityClient = vBodies[0].m_pBlock->m_OwnerId >= 0 && vBodies[0].m_pBlock->m_OwnerId < MAX_CLIENTS ? vBodies[0].m_pBlock->m_OwnerId : SERVER_DEMO_CLIENT;
 		for(int Gy = MinGy; Gy <= MaxGy; Gy++)
 		{
@@ -1118,6 +1114,23 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
 					continue;
 				if(!pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient))
+					continue;
+				vStaticGrid[(size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx)] = 1;
+			}
+		}
+	}
+
+	if(!vStaticGrid.empty() && Collision()->GetWidth() > 0 && Collision()->GetHeight() > 0)
+	{
+		const int MapMinGx = std::clamp(MinGx, 0, Collision()->GetWidth() - 1);
+		const int MapMaxGx = std::clamp(MaxGx, 0, Collision()->GetWidth() - 1);
+		const int MapMinGy = std::clamp(MinGy, 0, Collision()->GetHeight() - 1);
+		const int MapMaxGy = std::clamp(MaxGy, 0, Collision()->GetHeight() - 1);
+		for(int Gy = MapMinGy; Gy <= MapMaxGy; Gy++)
+		{
+			for(int Gx = MapMinGx; Gx <= MapMaxGx; Gx++)
+			{
+				if(!Collision()->IsSolid(Gx * 32 + 16, Gy * 32 + 16))
 					continue;
 				vStaticGrid[(size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx)] = 1;
 			}
