@@ -7,7 +7,6 @@
 #include <box2d/box2d.h>
 #include <cstdint>
 #include <cmath>
-#include <set>
 #include <game/gamecore.h>
 #include <game/generated/protocol.h>
 #include <game/mapitems.h>
@@ -1025,8 +1024,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		BodyDef.angle = pBlock->m_Angle;
 		BodyDef.linearVelocity.Set(pBlock->m_Vel.x * InvPhysScale, pBlock->m_Vel.y * InvPhysScale);
 		BodyDef.angularVelocity = pBlock->m_AngularVel;
-		BodyDef.linearDamping = 0.0f;
-		BodyDef.angularDamping = 0.02f;
+		BodyDef.linearDamping = 0.01f;
+		BodyDef.angularDamping = 0.08f;
 		BodyDef.bullet = true;
 		BodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pBlock);
 		BodyData.m_pBody = World.CreateBody(&BodyDef);
@@ -1039,20 +1038,30 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			b2FixtureDef FixtureDef;
 			FixtureDef.shape = &Shape;
 			FixtureDef.density = 1.0f;
-			FixtureDef.friction = 0.45f;
-			FixtureDef.restitution = 0.18f;
+			FixtureDef.friction = 0.62f;
+			FixtureDef.restitution = 0.0f;
 			BodyData.m_pBody->CreateFixture(&FixtureDef);
 		}
 	}
 
 	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
-	std::set<CBuilderBlock *> vpStaticBlocks;
+	int MinGx = 0;
+	int MaxGx = -1;
+	int MinGy = 0;
+	int MaxGy = -1;
+	int GridWidth = 0;
+	std::vector<unsigned char> vStaticGrid;
 	if(pController)
 	{
-		const int MinGx = (int)floor(BoundsMin.x / 32.0f);
-		const int MaxGx = (int)floor(BoundsMax.x / 32.0f);
-		const int MinGy = (int)floor(BoundsMin.y / 32.0f);
-		const int MaxGy = (int)floor(BoundsMax.y / 32.0f);
+		MinGx = (int)floor(BoundsMin.x / 32.0f);
+		MaxGx = (int)floor(BoundsMax.x / 32.0f);
+		MinGy = (int)floor(BoundsMin.y / 32.0f);
+		MaxGy = (int)floor(BoundsMax.y / 32.0f);
+		GridWidth = MaxGx - MinGx + 1;
+		const int GridHeight = MaxGy - MinGy + 1;
+		if(GridWidth > 0 && GridHeight > 0)
+			vStaticGrid.resize((size_t)GridWidth * (size_t)GridHeight, 0);
+		const int VisibilityClient = vBodies[0].m_pBlock->m_OwnerId >= 0 && vBodies[0].m_pBlock->m_OwnerId < MAX_CLIENTS ? vBodies[0].m_pBlock->m_OwnerId : SERVER_DEMO_CLIENT;
 		for(int Gy = MinGy; Gy <= MaxGy; Gy++)
 		{
 			for(int Gx = MinGx; Gx <= MaxGx; Gx++)
@@ -1060,28 +1069,50 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				CBuilderBlock *pBlock = pController->GetBlockAtGrid(Gx, Gy);
 				if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
 					continue;
-				const int VisibilityClient = vBodies[0].m_pBlock->m_OwnerId >= 0 && vBodies[0].m_pBlock->m_OwnerId < MAX_CLIENTS ? vBodies[0].m_pBlock->m_OwnerId : SERVER_DEMO_CLIENT;
 				if(!pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient))
 					continue;
-				vpStaticBlocks.insert(pBlock);
+				vStaticGrid[(size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx)] = 1;
 			}
 		}
 	}
 
-	for(CBuilderBlock *pBlock : vpStaticBlocks)
+	for(int Gy = MinGy; Gy <= MaxGy; Gy++)
 	{
-		b2BodyDef BodyDef;
-		BodyDef.type = b2_staticBody;
-		BodyDef.position.Set(pBlock->GetPos().x * InvPhysScale, pBlock->GetPos().y * InvPhysScale);
-		b2Body *pBody = World.CreateBody(&BodyDef);
+		for(int Gx = MinGx; Gx <= MaxGx;)
+		{
+			const size_t GridIndex = (size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx);
+			if(vStaticGrid.empty() || !vStaticGrid[GridIndex])
+			{
+				Gx++;
+				continue;
+			}
 
-		b2PolygonShape Shape;
-		Shape.SetAsBox(0.5f, 0.5f);
-		b2FixtureDef FixtureDef;
-		FixtureDef.shape = &Shape;
-		FixtureDef.friction = 0.55f;
-		FixtureDef.restitution = 0.05f;
-		pBody->CreateFixture(&FixtureDef);
+			const int RunStart = Gx;
+			while(Gx <= MaxGx)
+			{
+				const size_t RunIndex = (size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx);
+				if(!vStaticGrid[RunIndex])
+					break;
+				Gx++;
+			}
+			const int RunEnd = Gx - 1;
+			const float RunWidth = (float)(RunEnd - RunStart + 1);
+			const float CenterX = ((float)(RunStart + RunEnd) * 16.0f + 16.0f) * InvPhysScale;
+			const float CenterY = ((float)Gy * 32.0f + 16.0f) * InvPhysScale;
+
+			b2BodyDef BodyDef;
+			BodyDef.type = b2_staticBody;
+			BodyDef.position.Set(CenterX, CenterY);
+			b2Body *pBody = World.CreateBody(&BodyDef);
+
+			b2PolygonShape Shape;
+			Shape.SetAsBox(RunWidth * 0.5f, 0.5f);
+			b2FixtureDef FixtureDef;
+			FixtureDef.shape = &Shape;
+			FixtureDef.friction = 0.68f;
+			FixtureDef.restitution = 0.0f;
+			pBody->CreateFixture(&FixtureDef);
+		}
 	}
 
 	static constexpr int SubSteps = 4;
@@ -1107,7 +1138,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		pBlock->m_AngularVel = BodyData.m_pBody->GetAngularVelocity();
 		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
 		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
-		pBlock->m_AngularVel = std::clamp(pBlock->m_AngularVel, -0.25f, 0.25f);
+		pBlock->m_AngularVel = std::clamp(pBlock->m_AngularVel, -0.18f, 0.18f);
 		pBlock->m_Grounded = false;
 		pBlock->m_BlockedLeft = false;
 		pBlock->m_BlockedRight = false;
