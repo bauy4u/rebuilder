@@ -991,6 +991,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		b2Body *m_pBody;
 		bool m_HasBlockContact;
 		bool m_SupportedByBlock;
+		vec2 m_BlockNormal;
 	};
 
 	std::vector<SBlockBody> vBodies;
@@ -1213,7 +1214,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		const vec2 CharPos = pChar->GetPos();
 		if(CharPos.x < CharBoundsMin.x || CharPos.x > CharBoundsMax.x || CharPos.y < CharBoundsMin.y || CharPos.y > CharBoundsMax.y)
 			continue;
-		vCharacterBodies.push_back({pChar, nullptr, false, false});
+		vCharacterBodies.push_back({pChar, nullptr, false, false, vec2(0.0f, 0.0f)});
 	}
 
 	for(SCharacterBody &CharData : vCharacterBodies)
@@ -1280,6 +1281,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		pContact->GetWorldManifold(&WorldManifold);
 		const b2Vec2 Normal = WorldManifold.normal;
 		const b2Vec2 NormalOnChar = pCharA ? b2Vec2(-Normal.x, -Normal.y) : Normal;
+		pCharData->m_BlockNormal += vec2(NormalOnChar.x, NormalOnChar.y);
 		if(NormalOnChar.y < -0.45f && absolute(NormalOnChar.y) > absolute(NormalOnChar.x))
 			pCharData->m_SupportedByBlock = true;
 	}
@@ -1323,7 +1325,19 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		const b2Vec2 BodyVel = CharData.m_pBody->GetLinearVelocity();
 		vec2 SolvedPos(BodyPos.x * PhysScale, BodyPos.y * PhysScale);
 		const vec2 CurrentPos = pChar->GetPos();
-		const vec2 Delta = SolvedPos - CurrentPos;
+		vec2 Delta = SolvedPos - CurrentPos;
+		if(length_squared(CharData.m_BlockNormal) > 0.0001f)
+		{
+			const vec2 Normal = normalize(CharData.m_BlockNormal);
+			const float AlongNormal = maximum(0.0f, dot(Delta, Normal));
+			vec2 TangentDelta = Delta - Normal * dot(Delta, Normal);
+			const float TangentLength = length(TangentDelta);
+			const float TangentLimit = CharData.m_SupportedByBlock ? 4.0f : 1.5f;
+			if(TangentLength > TangentLimit)
+				TangentDelta *= TangentLimit / TangentLength;
+			Delta = Normal * minimum(AlongNormal, 32.0f) + TangentDelta;
+			SolvedPos = CurrentPos + Delta;
+		}
 		const float DeltaLength = length(Delta);
 		if(DeltaLength > 48.0f)
 			SolvedPos = CurrentPos + Delta * (48.0f / DeltaLength);
