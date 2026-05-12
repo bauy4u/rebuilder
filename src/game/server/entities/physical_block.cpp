@@ -1027,29 +1027,58 @@ void CPhysicalBlock::ApplyFlowingFreezeForces()
 		return;
 
 	vec2 FlowForce(0.0f, 0.0f);
-	float Samples = 0.0f;
-	float StrongSamples = 0.0f;
-	std::vector<uint64_t> vHandledCells;
-	auto SampleFreezeCell = [&](int Gx, int Gy, float Weight, bool BuoyantContact) {
+	float FlowSamples = 0.0f;
+	float SubmergedCells = 0.0f;
+	float SupportCells = 0.0f;
+	std::vector<uint64_t> vHandledFlowCells;
+	auto WaterAt = [&](int Gx, int Gy, vec2 *pFlowDir, float *pFill) {
+		CFlowingFreeze *pFreeze = pController->GetFlowingFreezeAtGrid(Gx, Gy);
+		if(pFreeze && pController->IsBlockVisibleTo(pFreeze->GetOwnerId(), m_OwnerId))
+		{
+			if(pFlowDir)
+				*pFlowDir = pFreeze->GetFlowDir();
+			if(pFill)
+				*pFill = 1.0f - minimum((float)pFreeze->GetLevel(), 6.0f) / 7.0f;
+			return true;
+		}
+
+		CBuilderBlock *pBlock = pController->GetBlockAtGrid(Gx, Gy);
+		if(pBlock && pBlock->IsPlaced() && !pBlock->IsMarkedForDestroy() && pBlock->GetBlockType() == 1 &&
+			pController->IsBlockVisibleTo(pBlock->GetOwnerId(), m_OwnerId))
+		{
+			if(pFlowDir)
+				*pFlowDir = vec2(0.0f, 0.0f);
+			if(pFill)
+				*pFill = 1.0f;
+			return true;
+		}
+
+		const vec2 Pos(Gx * 32.0f + 16.0f, Gy * 32.0f + 16.0f);
+		const int Tile = Collision()->GetCollisionAt(Pos.x, Pos.y);
+		if(Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE)
+		{
+			if(pFlowDir)
+				*pFlowDir = vec2(0.0f, 0.0f);
+			if(pFill)
+				*pFill = 1.0f;
+			return true;
+		}
+		return false;
+	};
+	auto SampleFlowCell = [&](int Gx, int Gy, float Weight) {
 		if(Weight <= 0.0f)
 			return;
 		const uint64_t Key = CGameControllerBuilder::GridKey(Gx, Gy);
-		if(std::find(vHandledCells.begin(), vHandledCells.end(), Key) != vHandledCells.end())
+		if(std::find(vHandledFlowCells.begin(), vHandledFlowCells.end(), Key) != vHandledFlowCells.end())
 			return;
-		vHandledCells.push_back(Key);
+		vHandledFlowCells.push_back(Key);
 
-		CFlowingFreeze *pFreeze = pController->GetFlowingFreezeAtGrid(Gx, Gy);
-		if(!pFreeze)
+		vec2 Dir(0.0f, 0.0f);
+		float Fill = 1.0f;
+		if(!WaterAt(Gx, Gy, &Dir, &Fill))
 			return;
-		if(!pController->IsBlockVisibleTo(pFreeze->GetOwnerId(), m_OwnerId))
-			return;
-
-		const float Fill = 1.0f - minimum((float)pFreeze->GetLevel(), 6.0f) / 7.0f;
-		const vec2 Dir = pFreeze->GetFlowDir();
 		FlowForce += Dir * (0.18f + 0.18f * Fill) * Weight;
-		if(BuoyantContact || Dir.y > 0.35f)
-			StrongSamples += Weight;
-		Samples += Weight;
+		FlowSamples += Weight;
 	};
 
 	for(vec2 Cell : m_vLocalCells)
@@ -1057,19 +1086,29 @@ void CPhysicalBlock::ApplyFlowingFreezeForces()
 		const vec2 WorldCell = m_Pos + RotateLocal(Cell);
 		const int Gx = (int)floor(WorldCell.x / 32.0f);
 		const int Gy = (int)floor(WorldCell.y / 32.0f);
-		SampleFreezeCell(Gx, Gy, 1.0f, true);
-		SampleFreezeCell(Gx, Gy + 1, 0.85f, true);
-		SampleFreezeCell(Gx - 1, Gy, 0.35f, false);
-		SampleFreezeCell(Gx + 1, Gy, 0.35f, false);
+
+		if(WaterAt(Gx, Gy, nullptr, nullptr))
+			SubmergedCells += 1.0f;
+		if(WaterAt(Gx, Gy + 1, nullptr, nullptr))
+			SupportCells += 1.0f;
+
+		SampleFlowCell(Gx, Gy, 1.0f);
+		SampleFlowCell(Gx, Gy + 1, 0.85f);
+		SampleFlowCell(Gx - 1, Gy, 0.35f);
+		SampleFlowCell(Gx + 1, Gy, 0.35f);
 	}
 
-	if(Samples <= 0.0f)
+	if(SubmergedCells <= 0.0f && SupportCells <= 0.0f && FlowSamples <= 0.0f)
 		return;
 
-	const float Coverage = std::clamp((float)Samples / maximum((float)m_vLocalCells.size(), 1.0f), 0.0f, 1.0f);
-	const float StrongCoverage = std::clamp((float)StrongSamples / maximum((float)m_vLocalCells.size(), 1.0f), 0.0f, 1.0f);
-	m_Vel += FlowForce / Samples;
-	m_Vel.y -= Tuning()->m_Gravity * (0.72f * Coverage + 0.45f * StrongCoverage);
+	const float CellCount = maximum((float)m_vLocalCells.size(), 1.0f);
+	const float SupportTarget = std::clamp(std::sqrt(CellCount), 1.0f, 4.0f);
+	const float SupportCoverage = std::clamp(SupportCells / SupportTarget, 0.0f, 1.0f);
+	const float SubmergedCoverage = std::clamp(SubmergedCells / CellCount, 0.0f, 1.0f);
+	const float Coverage = maximum(SupportCoverage, SubmergedCoverage);
+	if(FlowSamples > 0.0f)
+		m_Vel += FlowForce / FlowSamples;
+	m_Vel.y -= Tuning()->m_Gravity * (1.65f * SupportCoverage + 0.45f * SubmergedCoverage);
 	const float Drag = std::clamp(1.0f - 0.08f * Coverage, 0.84f, 1.0f);
 	m_Vel.x *= Drag;
 	m_Vel.y *= std::clamp(1.0f - 0.035f * Coverage, 0.90f, 1.0f);
