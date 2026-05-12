@@ -129,6 +129,7 @@ void CGameControllerBuilder::OnCharacterSpawn(class CCharacter *pChr)
     if(pChr && pChr->GetPlayer())  
     {  
         int ClientId = pChr->GetPlayer()->GetCid();  
+        pChr->GiveWeapon(WEAPON_LASER);
           
         // 重置玩家状态  
         m_aPlayerLastWeapon[ClientId] = WEAPON_GUN;  
