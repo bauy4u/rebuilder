@@ -527,10 +527,12 @@ bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Dir
 		str_format(aBuf, sizeof(aBuf), "已活化%s方块组: %d块", pBlockName, ActivatedBlocks);
 		GameServer()->SendChatTarget(ClientId, aBuf);
 	}
-	else if(pBlock && ActivatableBlockType == 1 && ActivateFreezeFlow(ClientId, pBlock))
+	else if(pBlock && ActivatableBlockType == 1 && ActivateFreezeFlow(ClientId, pBlock, &ActivatedBlocks))
 	{
 		GameServer()->CreateHammerHit(ActivatableBlockPos, pChr->TeamMask());
-		GameServer()->SendChatTarget(ClientId, "已活化FREEZE流体");
+		char aBuf[96];
+		str_format(aBuf, sizeof(aBuf), "已活化FREEZE流体: %d格", ActivatedBlocks);
+		GameServer()->SendChatTarget(ClientId, aBuf);
 	}
 
 	GameServer()->CreateSound(pChr->GetPos(), SOUND_LASER_FIRE, pChr->TeamMask());
@@ -616,45 +618,84 @@ bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *
 	return true;
 }
 
-bool CGameControllerBuilder::ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock)
+bool CGameControllerBuilder::ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks)
 {
 	if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || pBlock->GetBlockType() != 1)
 		return false;
 	if(!IsBlockVisibleToSnap(ClientId, pBlock->GetPos(), pBlock->GetOwnerId()))
 		return false;
-	if((int)m_FlowingFreezeGrid.size() >= MAX_FLOWING_FREEZE_CELLS)
+
+	const int OwnerId = pBlock->GetOwnerId();
+	std::set<CBuilderBlock *> Group;
+	std::queue<CBuilderBlock *> SearchQueue;
+	Group.insert(pBlock);
+	SearchQueue.push(pBlock);
+
+	static const int dx[] = {0, 1, 0, -1};
+	static const int dy[] = {-1, 0, 1, 0};
+	while(!SearchQueue.empty())
+	{
+		CBuilderBlock *pCurrent = SearchQueue.front();
+		SearchQueue.pop();
+		const int Gx = (int)floor(pCurrent->GetPos().x / 32.0f);
+		const int Gy = (int)floor(pCurrent->GetPos().y / 32.0f);
+		for(int i = 0; i < 4; i++)
+		{
+			CBuilderBlock *pNeighbor = GetBlockAtGrid(Gx + dx[i], Gy + dy[i]);
+			if(!pNeighbor || Group.find(pNeighbor) != Group.end())
+				continue;
+			if(!pNeighbor->IsPlaced() || pNeighbor->IsMarkedForDestroy() || pNeighbor->GetBlockType() != 1)
+				continue;
+			if(pNeighbor->GetOwnerId() != OwnerId || !IsBlockVisibleToSnap(ClientId, pNeighbor->GetPos(), pNeighbor->GetOwnerId()))
+				continue;
+			Group.insert(pNeighbor);
+			SearchQueue.push(pNeighbor);
+		}
+	}
+
+	if((int)m_FlowingFreezeGrid.size() + (int)Group.size() > MAX_FLOWING_FREEZE_CELLS)
 	{
 		GameServer()->SendChatTarget(ClientId, "FREEZE流体数量已达上限");
 		return false;
 	}
 
-	const vec2 Pos = pBlock->GetPos();
-	const int OwnerId = pBlock->GetOwnerId();
-	const int Gx = (int)floor(Pos.x / 32.0f);
-	const int Gy = (int)floor(Pos.y / 32.0f);
-
-	static const int dx[] = {0, 1, 0, -1};
-	static const int dy[] = {-1, 0, 1, 0};
 	std::set<CBuilderBlock *> DirtyNeighbors;
-	for(int i = 0; i < 4; i++)
+	std::vector<std::pair<int, int>> vFlowCells;
+	vFlowCells.reserve(Group.size());
+	for(CBuilderBlock *pGroupBlock : Group)
 	{
-		CBuilderBlock *pNeighbor = GetBlockAtGrid(Gx + dx[i], Gy + dy[i]);
-		if(pNeighbor && pNeighbor != pBlock && pNeighbor->IsPlaced() && !pNeighbor->IsMarkedForDestroy())
-			DirtyNeighbors.insert(pNeighbor);
+		const int Gx = (int)floor(pGroupBlock->GetPos().x / 32.0f);
+		const int Gy = (int)floor(pGroupBlock->GetPos().y / 32.0f);
+		vFlowCells.push_back({Gx, Gy});
+		for(int i = 0; i < 4; i++)
+		{
+			CBuilderBlock *pNeighbor = GetBlockAtGrid(Gx + dx[i], Gy + dy[i]);
+			if(pNeighbor && Group.find(pNeighbor) == Group.end() && pNeighbor->IsPlaced() && !pNeighbor->IsMarkedForDestroy())
+				DirtyNeighbors.insert(pNeighbor);
+		}
 	}
 
-	ClearBlockOutline(pBlock);
-	UnregisterBlock(pBlock);
-	pBlock->Reset();
+	for(CBuilderBlock *pGroupBlock : Group)
+	{
+		ClearBlockOutline(pGroupBlock);
+		UnregisterBlock(pGroupBlock);
+		pGroupBlock->Reset();
+	}
 	for(CBuilderBlock *pNeighbor : DirtyNeighbors)
 		MarkBlockGroupDirty(pNeighbor);
 	SetBlockGroupsDirty();
 
-	if(!SpawnFlowingFreeze(OwnerId, Gx, Gy, 0))
-		return false;
+	int Spawned = 0;
+	for(const auto &Cell : vFlowCells)
+	{
+		if(SpawnFlowingFreeze(OwnerId, Cell.first, Cell.second, 0))
+			Spawned++;
+	}
+	if(pActivatedBlocks)
+		*pActivatedBlocks = Spawned;
 
-	dbg_msg("builder", "Player %d activated flowing freeze at %d %d", ClientId, Gx, Gy);
-	return true;
+	dbg_msg("builder", "Player %d activated flowing freeze group (%d cells)", ClientId, Spawned);
+	return Spawned > 0;
 }
 
 bool CGameControllerBuilder::IntersectSegmentBox(vec2 From, vec2 To, vec2 Center, vec2 Size, float *pOutFraction) const
@@ -693,8 +734,6 @@ bool CGameControllerBuilder::OnBuilderBlockPlaced(int ClientId, vec2 Pos, CBuild
     dbg_msg("builder", "OnBuilderBlockPlaced called for client %d at %f,%f", ClientId, Pos.x, Pos.y);
 
 	IncrementPlayerBlockCount(ClientId);
-	ClearFlowingFreezeAtGrid((int)floor(Pos.x / 32.0f), (int)floor(Pos.y / 32.0f));
-
     if(pNewBlock && pNewBlock->HasCollision())
     {
         CreateDoorForBlock(pNewBlock);
@@ -1992,16 +2031,6 @@ CFlowingFreeze *CGameControllerBuilder::GetFlowingFreezeAtGrid(int gx, int gy)
 	if(it != m_FlowingFreezeGrid.end())
 		return it->second;
 	return nullptr;
-}
-
-bool CGameControllerBuilder::ClearFlowingFreezeAtGrid(int gx, int gy)
-{
-	CFlowingFreeze *pFreeze = GetFlowingFreezeAtGrid(gx, gy);
-	if(!pFreeze)
-		return false;
-	UnregisterFlowingFreeze(pFreeze);
-	pFreeze->Reset();
-	return true;
 }
 
 bool CGameControllerBuilder::CanFlowingFreezeOccupyGrid(int gx, int gy)

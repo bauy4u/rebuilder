@@ -604,7 +604,6 @@ void CPhysicalBlock::Tick()
 	ApplyMapSpeedups();
 	ApplyBuilderSpeedups();
 	ApplyFlowingFreezeForces();
-	DisplaceFlowingFreeze();
 	m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
 	m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
 	m_AngularVel *= 0.992f;
@@ -1075,37 +1074,6 @@ void CPhysicalBlock::ApplyFlowingFreezeForces()
 	m_Vel.x *= Drag;
 	m_Vel.y *= std::clamp(1.0f - 0.035f * Coverage, 0.90f, 1.0f);
 	m_AngularVel *= std::clamp(1.0f - 0.07f * Coverage, 0.86f, 1.0f);
-}
-
-void CPhysicalBlock::DisplaceFlowingFreeze()
-{
-	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
-	if(!pController || m_vLocalCells.empty())
-		return;
-
-	vec2 Min = m_Pos + RotateLocal(m_vLocalCells[0]);
-	vec2 Max = Min;
-	for(vec2 Cell : m_vLocalCells)
-	{
-		const vec2 WorldCell = m_Pos + RotateLocal(Cell);
-		Min.x = minimum(Min.x, WorldCell.x);
-		Min.y = minimum(Min.y, WorldCell.y);
-		Max.x = maximum(Max.x, WorldCell.x);
-		Max.y = maximum(Max.y, WorldCell.y);
-	}
-
-	const int MinGx = (int)floor((Min.x - 16.0f) / 32.0f);
-	const int MaxGx = (int)floor((Max.x + 16.0f) / 32.0f);
-	const int MinGy = (int)floor((Min.y - 16.0f) / 32.0f);
-	const int MaxGy = (int)floor((Max.y + 16.0f) / 32.0f);
-	for(int gy = MinGy; gy <= MaxGy; gy++)
-	{
-		for(int gx = MinGx; gx <= MaxGx; gx++)
-		{
-			if(BlocksFlowAtGrid(gx, gy))
-				pController->ClearFlowingFreezeAtGrid(gx, gy);
-		}
-	}
 }
 
 vec2 CPhysicalBlock::VelocityAt(vec2 Point) const

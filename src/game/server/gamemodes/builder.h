@@ -177,7 +177,7 @@ public:
     bool IsOutlineBoundsClipped(CBuilderBlock *pLeader, int SnappingClient);
     CBuilderBlock *IntersectActivatableBlock(int ClientId, vec2 From, vec2 To);
     bool ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks = nullptr);
-    bool ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock);
+    bool ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks = nullptr);
     bool IntersectSegmentBox(vec2 From, vec2 To, vec2 Center, vec2 Size, float *pOutFraction) const;
     // 新增：门实体管理方法
     void CreateDoorForBlock(CBuilderBlock* pBlock);
@@ -193,7 +193,6 @@ public:
     void RegisterFlowingFreeze(CFlowingFreeze *pFreeze);
     void UnregisterFlowingFreeze(CFlowingFreeze *pFreeze);
     CFlowingFreeze *GetFlowingFreezeAtGrid(int gx, int gy);
-    bool ClearFlowingFreezeAtGrid(int gx, int gy);
     bool CanFlowingFreezeOccupyGrid(int gx, int gy);
     bool SpawnFlowingFreeze(int OwnerId, int gx, int gy, int Level, vec2 FlowDir = vec2(0.0f, 1.0f));
     void ClearPlayerFlowingFreeze(int ClientId);
