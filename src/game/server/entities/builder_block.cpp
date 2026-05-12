@@ -20,7 +20,7 @@ const BlockTypeConfig CBuilderBlock::s_BlockConfigs[] = {
      []() { return std::make_unique<CFreezeBlockBehavior>(); }},  
     {2, "HOOK", "钩住的方块", TILE_STOPA, true, LASERTYPE_SHOTGUN, 0x00FF00,  
      []() { return std::make_unique<CNohookBlockBehavior>(); }}, 
-	{3, "SPEEDUP", "加速箭头", TILE_AIR, false, LASERTYPE_SHOTGUN, 0xFFFF00,
+	{3, "SPEEDUP", "加速箭头", TILE_AIR, false, LASERTYPE_RIFLE, 0xFFFF00,
 	 []() { return std::make_unique<CSpeedupBlockBehavior>(); }},
 };  
   
@@ -298,7 +298,7 @@ void CBuilderBlock::DrawSpeedupArrows(int SnappingClient)
 
 	int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
 	const BlockTypeConfig *pConfig = GetBlockTypeConfig(m_BlockType);
-	const int LaserType = pConfig ? pConfig->laserType : LASERTYPE_SHOTGUN;
+	const int LaserType = m_State == STATE_PREVIEW ? LASERTYPE_SHOTGUN : (pConfig ? pConfig->laserType : LASERTYPE_RIFLE);
 	const int Color = pConfig ? pConfig->color : 0xFFFF00;
 	vec2 Dir = direction(m_Angle);
 	vec2 Perp = vec2(-Dir.y, Dir.x);
