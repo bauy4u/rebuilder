@@ -63,6 +63,7 @@ class CPhysicalBlock : public CEntity
 	void ApplyMapSpeedups();
 	void ApplyBuilderSpeedups();
 	void ApplyFlowingFreezeForces();
+	void DisplaceFlowingFreeze();
 	void StabilizeRotation(float Strength);
 	vec2 VelocityAt(vec2 Point) const;
 	bool ResolveObb(vec2 OtherPos, vec2 OtherSize, float OtherAngle, vec2 OtherVel, float OtherAngularVel, CPhysicalBlock *pOtherBlock);

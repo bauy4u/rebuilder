@@ -193,6 +193,7 @@ public:
     void RegisterFlowingFreeze(CFlowingFreeze *pFreeze);
     void UnregisterFlowingFreeze(CFlowingFreeze *pFreeze);
     CFlowingFreeze *GetFlowingFreezeAtGrid(int gx, int gy);
+    bool ClearFlowingFreezeAtGrid(int gx, int gy);
     bool CanFlowingFreezeOccupyGrid(int gx, int gy);
     bool SpawnFlowingFreeze(int OwnerId, int gx, int gy, int Level, vec2 FlowDir = vec2(0.0f, 1.0f));
     void ClearPlayerFlowingFreeze(int ClientId);

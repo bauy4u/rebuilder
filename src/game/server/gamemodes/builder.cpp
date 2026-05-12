@@ -693,6 +693,7 @@ bool CGameControllerBuilder::OnBuilderBlockPlaced(int ClientId, vec2 Pos, CBuild
     dbg_msg("builder", "OnBuilderBlockPlaced called for client %d at %f,%f", ClientId, Pos.x, Pos.y);
 
 	IncrementPlayerBlockCount(ClientId);
+	ClearFlowingFreezeAtGrid((int)floor(Pos.x / 32.0f), (int)floor(Pos.y / 32.0f));
 
     if(pNewBlock && pNewBlock->HasCollision())
     {
@@ -1991,6 +1992,16 @@ CFlowingFreeze *CGameControllerBuilder::GetFlowingFreezeAtGrid(int gx, int gy)
 	if(it != m_FlowingFreezeGrid.end())
 		return it->second;
 	return nullptr;
+}
+
+bool CGameControllerBuilder::ClearFlowingFreezeAtGrid(int gx, int gy)
+{
+	CFlowingFreeze *pFreeze = GetFlowingFreezeAtGrid(gx, gy);
+	if(!pFreeze)
+		return false;
+	UnregisterFlowingFreeze(pFreeze);
+	pFreeze->Reset();
+	return true;
 }
 
 bool CGameControllerBuilder::CanFlowingFreezeOccupyGrid(int gx, int gy)
