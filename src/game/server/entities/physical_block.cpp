@@ -460,7 +460,7 @@ bool CPhysicalBlock::IsHookable() const
 
 float CPhysicalBlock::GetPhysicsDensity() const
 {
-	return IsHookable() ? 0.55f : 1.0f;
+	return IsHookable() ? 0.65f : 1.0f;
 }
 
 float CPhysicalBlock::GetHookMassScale() const
@@ -468,7 +468,7 @@ float CPhysicalBlock::GetHookMassScale() const
 	const float Cells = maximum((float)m_vLocalCells.size(), 1.0f);
 	if(!IsHookable())
 		return maximum(std::sqrt(Cells * GetPhysicsDensity()), 1.0f);
-	return 0.62f + std::pow(maximum(Cells - 1.0f, 0.0f), 0.58f) * 0.34f;
+	return maximum(std::sqrt(Cells * GetPhysicsDensity()), 0.85f);
 }
 
 void CPhysicalBlock::ClearHookAttachment(int ClientId)
@@ -656,7 +656,7 @@ void CPhysicalBlock::ResolvePhysicalBlockHooks()
 		const float Stretch = std::clamp((Distance - 46.0f) / 96.0f, 0.0f, 1.75f);
 		const float RelativePull = maximum(dot(RelativeVel, PullDir), 0.0f);
 		const float MassScale = pBlock->GetHookMassScale();
-		const float PullStrength = minimum(pChar->Tuning()->m_HookDragAccel * (0.38f + 0.26f * Stretch) + RelativePull * 0.03f, 3.2f);
+		const float PullStrength = minimum(pChar->Tuning()->m_HookDragAccel * (0.30f + 0.22f * Stretch) + RelativePull * 0.025f, 2.6f);
 		pBlock->ApplyImpulse(PullDir * (PullStrength / MassScale), HookPos);
 		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
 		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
