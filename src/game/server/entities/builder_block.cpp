@@ -20,7 +20,7 @@ const BlockTypeConfig CBuilderBlock::s_BlockConfigs[] = {
      []() { return std::make_unique<CFreezeBlockBehavior>(); }},  
     {2, "HOOK", "钩住的方块", TILE_STOPA, true, LASERTYPE_SHOTGUN, 0x00FF00,  
      []() { return std::make_unique<CNohookBlockBehavior>(); }}, 
-	{3, "SPEEDUP", "加速箭头", TILE_AIR, false, LASERTYPE_RIFLE, 0xFFFF00,
+	{3, "SPEEDUP", "加速箭头", TILE_AIR, false, LASERTYPE_SHOTGUN, 0xFFFF00,
 	 []() { return std::make_unique<CSpeedupBlockBehavior>(); }},
 };  
   
@@ -106,6 +106,9 @@ void CBuilderBlock::Tick()
 {  
     if(m_State == STATE_PREVIEW)
     {
+        CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
+        if(pController && pController->ShouldSuppressPreviewPlacement(m_OwnerId))
+            return;
         CPreviewableEntity::Tick();
     }
 } 
@@ -160,6 +163,8 @@ void CBuilderBlock::Snap(int SnappingClient)
     }
     else if(m_State == STATE_PREVIEW)
     {
+        if(SnappingClient != m_OwnerId)
+            return;
         if(NetworkClipped(SnappingClient))
             return;
 
@@ -292,6 +297,9 @@ void CBuilderBlock::DrawSpeedupArrows(int SnappingClient)
 		return;
 
 	int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
+	const BlockTypeConfig *pConfig = GetBlockTypeConfig(m_BlockType);
+	const int LaserType = pConfig ? pConfig->laserType : LASERTYPE_SHOTGUN;
+	const int Color = pConfig ? pConfig->color : 0xFFFF00;
 	vec2 Dir = direction(m_Angle);
 	vec2 Perp = vec2(-Dir.y, Dir.x);
 	vec2 Center = m_Pos;
@@ -305,15 +313,15 @@ void CBuilderBlock::DrawSpeedupArrows(int SnappingClient)
 	GameServer()->SnapLaserObject(
 		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
 		m_LaserIds[0], Vertex, LeftWing,
-		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0xFFFF00);
+		Server()->Tick(), -1, LaserType, 0, Color);
 	GameServer()->SnapLaserObject(
 		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
 		m_LaserIds[1], Vertex, RightWing,
-		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0xFFFF00);
+		Server()->Tick(), -1, LaserType, 0, Color);
 	GameServer()->SnapLaserObject(
 		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
 		m_LaserIds[2], Vertex, Back,
-		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0xFFFF00);
+		Server()->Tick(), -1, LaserType, 0, Color);
 }
 
 void CBuilderBlock::DrawPlacedBlockLasers(int SnappingClient)  

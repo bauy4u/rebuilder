@@ -90,6 +90,7 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) 
 		m_aPlayerPrevNextWeapon[i] = 0;
 		m_aPlayerPrevPrevWeapon[i] = 0;
 		m_aPlayerPhysicalDebug[i] = false;
+		m_aPlayerSuppressPlacementUntilFireRelease[i] = false;
 		for(int j = 0; j < 3; j++) m_aPlayerStageLaserIds[i][j] = -1;
 
     }  
@@ -158,6 +159,7 @@ void CGameControllerBuilder::OnPlayerConnect(class CPlayer *pPlayer)
 	m_aPlayerBlockCount[ClientId] = 0;
     m_aPlayerBroadcastTick[ClientId] = 0;  
     m_aPlayerSelectionExitTick[ClientId] = 0;
+    m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
       
     // 发送欢迎消息   
 }  
@@ -177,6 +179,7 @@ void CGameControllerBuilder::OnPlayerDisconnect(class CPlayer *pPlayer, const ch
     m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
     m_aPlayerBroadcastTick[ClientId] = 0;
     m_aPlayerSelectionExitTick[ClientId] = 0;
+    m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
 
 	// 玩家未使用/remain则自动清除其所放置的方块
 	if(!m_aPlayerRemainBlocks[ClientId])
@@ -260,6 +263,8 @@ void CGameControllerBuilder::Tick()
         {
         	pChr->SetPosition(m_aPlayerLockedPosition[i]);
         	pChr->SetVelocity(vec2(0, 0));
+            if(pChr->GetActiveWeapon() != m_aPlayerLastWeapon[i])
+                pChr->SetActiveWeapon(m_aPlayerLastWeapon[i]);
         
         	if(Stage == SELECTSTAGE_ANGLE)
         	{
@@ -299,12 +304,17 @@ void CGameControllerBuilder::Tick()
         		{
         			m_aPlayerSelectionStage[i] = SELECTSTAGE_NONE;
         			m_aPlayerSelectedBlockType[i] = 3;
+                    m_aPlayerSuppressPlacementUntilFireRelease[i] = true;
         			ClearPlayerPreviewEntities(i);
         			if(IsInBuildMode(i))
         				CreateBuilderBlockPreview(i);
         			SendImmediateBroadcast(i);
         		}
         	}
+        }
+        else if(m_aPlayerSuppressPlacementUntilFireRelease[i] && !(pChr->GetCore().m_Input.m_Fire & 1))
+        {
+            m_aPlayerSuppressPlacementUntilFireRelease[i] = false;
         }
               
         // 选择阶段阻止武器切换
@@ -1218,6 +1228,13 @@ bool CGameControllerBuilder::IsInSelectionMode(int ClientId) const
     return m_aPlayerSelectionStage[ClientId] != SELECTSTAGE_NONE;  
 }
 
+bool CGameControllerBuilder::ShouldSuppressPreviewPlacement(int ClientId) const
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return false;
+	return m_aPlayerSelectionStage[ClientId] != SELECTSTAGE_NONE || m_aPlayerSuppressPlacementUntilFireRelease[ClientId];
+}
+
 void CGameControllerBuilder::EnterSelectionMode(int ClientId)  
 {  
     if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
@@ -1228,6 +1245,7 @@ void CGameControllerBuilder::EnterSelectionMode(int ClientId)
         return;  
       
     m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_BLOCKTYPE;  
+    m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
       
     // 记录玩家当前位置，用于位置锁定  
     m_aPlayerLockedPosition[ClientId] = pPlayer->GetCharacter()->GetPos();  
@@ -1251,6 +1269,7 @@ void CGameControllerBuilder::ExitSelectionMode(int ClientId)
         return;  
       
     m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;  
+    m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
       
     // 清理选择预览实体  
     ClearPlayerPreviewEntities(ClientId);  
@@ -1741,11 +1760,11 @@ void CGameControllerBuilder::Snap(int SnappingClient)
 
 		int Color = (SnapStage == SELECTSTAGE_ANGLE) ? 0xFFFF00 : 0xFF8800;
 		GameServer()->SnapLaserObject(Ctx, m_aPlayerStageLaserIds[SnappingClient][0],
-			Vertex, LeftWing, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+			Vertex, LeftWing, Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
 		GameServer()->SnapLaserObject(Ctx, m_aPlayerStageLaserIds[SnappingClient][1],
-			Vertex, RightWing, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+			Vertex, RightWing, Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
 		GameServer()->SnapLaserObject(Ctx, m_aPlayerStageLaserIds[SnappingClient][2],
-			Vertex, Back, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+			Vertex, Back, Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
 	}
 	else
 	{
@@ -1862,6 +1881,7 @@ void CGameControllerBuilder::ForceDisableBuildTools(int ClientId)
 	m_aPlayerInBuildMode[ClientId] = false;
 	m_aPlayerInDemolishMode[ClientId] = false;
 	m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
+	m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
 	m_aPlayerBroadcastTick[ClientId] = Server()->Tick();
 	ClearPlayerPreviewEntities(ClientId);
 }

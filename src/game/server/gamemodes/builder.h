@@ -45,6 +45,7 @@ protected:
 	int m_aPlayerPrevPrevWeapon[MAX_CLIENTS];
 	int m_aPlayerStageLaserIds[MAX_CLIENTS][3];
 	bool m_aPlayerPhysicalDebug[MAX_CLIENTS];
+	bool m_aPlayerSuppressPlacementUntilFireRelease[MAX_CLIENTS];
 	
 
     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
@@ -133,6 +134,7 @@ public:
 
 	virtual bool IsBlockVisibleTo(int BlockOwnerId, int SnappingClient);
 	virtual bool IsBlockVisibleToSnap(int SnappingClient, vec2 Pos, int BlockOwnerId) { return IsBlockVisibleTo(BlockOwnerId, SnappingClient); }
+	bool ShouldSuppressPreviewPlacement(int ClientId) const;
 	virtual bool ShouldSkipEntityClipForBlockSnap(CBuilderBlock *pBlock, int SnappingClient);
 	virtual bool GetBlockRenderForSnap(CBuilderBlock *pBlock, int SnappingClient, std::vector<std::pair<vec2, vec2>> &OutEdges, bool &OutDrawIndividual);
 	virtual bool CanPlaceBlockAt(vec2 Pos, int ClientId) const { return true; }
