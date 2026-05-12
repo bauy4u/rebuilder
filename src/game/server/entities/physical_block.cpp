@@ -7,7 +7,9 @@
 #include <box2d/box2d.h>
 #include <cstdint>
 #include <cmath>
+#include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <game/gamecore.h>
 #include <game/generated/protocol.h>
 #include <game/mapitems.h>
@@ -998,6 +1000,14 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		bool m_SupportedByBlock;
 		vec2 m_BlockNormal;
 	};
+	struct SPersistentBox2DState
+	{
+		std::unique_ptr<b2World> m_pWorld;
+		CCollision *m_pCollision = nullptr;
+		std::unordered_map<CPhysicalBlock *, b2Body *> m_BlockBodies;
+		std::unordered_map<int64_t, b2Body *> m_MapStaticBodiesByRun;
+		std::vector<b2Body *> m_vBuilderStaticBodies;
+	};
 
 	std::vector<SBlockBody> vBodies;
 	vBodies.reserve(64);
@@ -1009,8 +1019,6 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			continue;
 		vBodies.push_back({pBlock, nullptr, false, false});
 	}
-	if(vBodies.empty())
-		return;
 
 	static constexpr float PhysScale = 32.0f;
 	static constexpr float InvPhysScale = 1.0f / PhysScale;
@@ -1018,24 +1026,112 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	static constexpr uint16_t Box2DCategoryStatic = 0x0002;
 	static constexpr uint16_t Box2DCategoryCharacter = 0x0004;
 	static constexpr uint16_t Box2DCategoryBlockCharacter = 0x0008;
-	b2World World(b2Vec2(0.0f, 0.0f));
-	World.SetAllowSleeping(false);
+	static SPersistentBox2DState s_Box2D;
 
-	vec2 BoundsMin(10000000.0f, 10000000.0f);
-	vec2 BoundsMax(-10000000.0f, -10000000.0f);
-	for(SBlockBody &BodyData : vBodies)
+	if(vBodies.empty())
 	{
-		CPhysicalBlock *pBlock = BodyData.m_pBlock;
-		const vec2 PredictedPos = pBlock->m_Pos + pBlock->m_Vel;
-		const vec2 SweepMin(minimum(pBlock->m_Pos.x, PredictedPos.x) - pBlock->m_Size.x - 64.0f,
-			minimum(pBlock->m_Pos.y, PredictedPos.y) - pBlock->m_Size.y - 64.0f);
-		const vec2 SweepMax(maximum(pBlock->m_Pos.x, PredictedPos.x) + pBlock->m_Size.x + 64.0f,
-			maximum(pBlock->m_Pos.y, PredictedPos.y) + pBlock->m_Size.y + 64.0f);
-		BoundsMin.x = minimum(BoundsMin.x, SweepMin.x);
-		BoundsMin.y = minimum(BoundsMin.y, SweepMin.y);
-		BoundsMax.x = maximum(BoundsMax.x, SweepMax.x);
-		BoundsMax.y = maximum(BoundsMax.y, SweepMax.y);
+		if(s_Box2D.m_pWorld)
+		{
+			for(auto &Entry : s_Box2D.m_BlockBodies)
+				s_Box2D.m_pWorld->DestroyBody(Entry.second);
+			s_Box2D.m_BlockBodies.clear();
+			for(b2Body *pBody : s_Box2D.m_vBuilderStaticBodies)
+				s_Box2D.m_pWorld->DestroyBody(pBody);
+			s_Box2D.m_vBuilderStaticBodies.clear();
+		}
+		return;
+	}
 
+	const bool ResetWorld = !s_Box2D.m_pWorld || s_Box2D.m_pCollision != Collision();
+	if(ResetWorld)
+	{
+		s_Box2D = SPersistentBox2DState{};
+		s_Box2D.m_pWorld = std::make_unique<b2World>(b2Vec2(0.0f, 0.0f));
+		s_Box2D.m_pWorld->SetAllowSleeping(false);
+		s_Box2D.m_pCollision = Collision();
+	}
+
+	b2World &World = *s_Box2D.m_pWorld;
+
+	auto CreateStaticRunBody = [&](int RunStart, int RunEnd, int Gy) {
+		const float RunWidth = (float)(RunEnd - RunStart + 1);
+		const float CenterX = ((float)(RunStart + RunEnd) * 16.0f + 16.0f) * InvPhysScale;
+		const float CenterY = ((float)Gy * 32.0f + 16.0f) * InvPhysScale;
+
+		b2BodyDef BodyDef;
+		BodyDef.type = b2_staticBody;
+		BodyDef.position.Set(CenterX, CenterY);
+		b2Body *pBody = World.CreateBody(&BodyDef);
+
+		b2PolygonShape Shape;
+		const float HalfWidth = RunWidth * 0.5f;
+		const float HalfHeight = 0.5f;
+		const float Bevel = minimum(0.10f, minimum(HalfWidth, HalfHeight) * 0.35f);
+		if(HalfWidth > Bevel + 0.01f && HalfHeight > Bevel + 0.01f)
+		{
+			b2Vec2 aVerts[8] = {
+				b2Vec2(-HalfWidth + Bevel, -HalfHeight),
+				b2Vec2(HalfWidth - Bevel, -HalfHeight),
+				b2Vec2(HalfWidth, -HalfHeight + Bevel),
+				b2Vec2(HalfWidth, HalfHeight - Bevel),
+				b2Vec2(HalfWidth - Bevel, HalfHeight),
+				b2Vec2(-HalfWidth + Bevel, HalfHeight),
+				b2Vec2(-HalfWidth, HalfHeight - Bevel),
+				b2Vec2(-HalfWidth, -HalfHeight + Bevel)};
+			Shape.Set(aVerts, 8);
+		}
+		else
+		{
+			Shape.SetAsBox(HalfWidth, HalfHeight);
+		}
+		b2FixtureDef FixtureDef;
+		FixtureDef.shape = &Shape;
+		FixtureDef.friction = 0.58f;
+		FixtureDef.restitution = 0.0f;
+		FixtureDef.filter.categoryBits = Box2DCategoryStatic;
+		FixtureDef.filter.maskBits = Box2DCategoryBlockSolver;
+		pBody->CreateFixture(&FixtureDef);
+		return pBody;
+	};
+
+	auto MapRunKey = [](int RunStart, int RunEnd, int Gy) {
+		return ((int64_t)Gy << 42) ^ ((int64_t)RunStart << 21) ^ (int64_t)RunEnd;
+	};
+
+	auto EnsureMapStaticBodies = [&](int MinGx, int MaxGx, int MinGy, int MaxGy) {
+		if(!Collision() || Collision()->GetWidth() <= 0 || Collision()->GetHeight() <= 0)
+			return;
+
+		const int MapMinGx = std::clamp(MinGx, 0, Collision()->GetWidth() - 1);
+		const int MapMaxGx = std::clamp(MaxGx, 0, Collision()->GetWidth() - 1);
+		const int MapMinGy = std::clamp(MinGy, 0, Collision()->GetHeight() - 1);
+		const int MapMaxGy = std::clamp(MaxGy, 0, Collision()->GetHeight() - 1);
+		for(int Gy = MapMinGy; Gy <= MapMaxGy; Gy++)
+		{
+			for(int Gx = MapMinGx; Gx <= MapMaxGx;)
+			{
+				if(!Collision()->IsSolid(Gx * 32 + 16, Gy * 32 + 16))
+				{
+					Gx++;
+					continue;
+				}
+
+				int RunStart = Gx;
+				while(RunStart > 0 && Collision()->IsSolid((RunStart - 1) * 32 + 16, Gy * 32 + 16))
+					RunStart--;
+				int RunEnd = Gx;
+				while(RunEnd + 1 < Collision()->GetWidth() && Collision()->IsSolid((RunEnd + 1) * 32 + 16, Gy * 32 + 16))
+					RunEnd++;
+
+				const int64_t Key = MapRunKey(RunStart, RunEnd, Gy);
+				if(s_Box2D.m_MapStaticBodiesByRun.find(Key) == s_Box2D.m_MapStaticBodiesByRun.end())
+					s_Box2D.m_MapStaticBodiesByRun.emplace(Key, CreateStaticRunBody(RunStart, RunEnd, Gy));
+				Gx = RunEnd + 1;
+			}
+		}
+	};
+
+	auto CreatePhysicalBlockBody = [&](CPhysicalBlock *pBlock) {
 		b2BodyDef BodyDef;
 		BodyDef.type = b2_dynamicBody;
 		BodyDef.position.Set(pBlock->m_Pos.x * InvPhysScale, pBlock->m_Pos.y * InvPhysScale);
@@ -1046,7 +1142,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		BodyDef.angularDamping = 0.08f;
 		BodyDef.bullet = true;
 		BodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pBlock);
-		BodyData.m_pBody = World.CreateBody(&BodyDef);
+		b2Body *pBody = World.CreateBody(&BodyDef);
 
 		std::vector<vec2> vFixtureCells = pBlock->m_vLocalCells;
 		std::sort(vFixtureCells.begin(), vFixtureCells.end(), [](const vec2 &A, const vec2 &B) {
@@ -1103,9 +1199,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				FixtureDef.restitution = 0.0f;
 				FixtureDef.filter.categoryBits = Box2DCategoryBlockSolver;
 				FixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryStatic;
-				BodyData.m_pBody->CreateFixture(&FixtureDef);
+				pBody->CreateFixture(&FixtureDef);
 
-				// Character contacts use a fuller shape so tees cannot slip through visual block corners.
 				b2PolygonShape CharacterShape;
 				const float CharacterHalfWidth = maximum(Width * 0.5f - 0.01f, 0.05f);
 				const float CharacterHalfHeight = 0.49f;
@@ -1118,13 +1213,71 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				CharacterFixtureDef.restitution = 0.0f;
 				CharacterFixtureDef.filter.categoryBits = Box2DCategoryBlockCharacter;
 				CharacterFixtureDef.filter.maskBits = Box2DCategoryCharacter;
-				BodyData.m_pBody->CreateFixture(&CharacterFixtureDef);
+				pBody->CreateFixture(&CharacterFixtureDef);
 
 				RunStart = RunEnd + 1;
 			}
 
 			i = RowEnd;
 		}
+
+		return pBody;
+	};
+
+	for(b2Body *pBody : s_Box2D.m_vBuilderStaticBodies)
+		World.DestroyBody(pBody);
+	s_Box2D.m_vBuilderStaticBodies.clear();
+
+	std::unordered_set<CPhysicalBlock *> ActiveBlocks;
+	ActiveBlocks.reserve(vBodies.size());
+	for(const SBlockBody &BodyData : vBodies)
+		ActiveBlocks.insert(BodyData.m_pBlock);
+
+	for(auto It = s_Box2D.m_BlockBodies.begin(); It != s_Box2D.m_BlockBodies.end();)
+	{
+		if(ActiveBlocks.find(It->first) != ActiveBlocks.end() && !It->first->IsMarkedForDestroy())
+		{
+			++It;
+			continue;
+		}
+		World.DestroyBody(It->second);
+		It = s_Box2D.m_BlockBodies.erase(It);
+	}
+
+	vec2 BoundsMin(10000000.0f, 10000000.0f);
+	vec2 BoundsMax(-10000000.0f, -10000000.0f);
+	for(SBlockBody &BodyData : vBodies)
+	{
+		CPhysicalBlock *pBlock = BodyData.m_pBlock;
+		const vec2 PredictedPos = pBlock->m_Pos + pBlock->m_Vel;
+		const vec2 SweepMin(minimum(pBlock->m_Pos.x, PredictedPos.x) - pBlock->m_Size.x - 64.0f,
+			minimum(pBlock->m_Pos.y, PredictedPos.y) - pBlock->m_Size.y - 64.0f);
+		const vec2 SweepMax(maximum(pBlock->m_Pos.x, PredictedPos.x) + pBlock->m_Size.x + 64.0f,
+			maximum(pBlock->m_Pos.y, PredictedPos.y) + pBlock->m_Size.y + 64.0f);
+		BoundsMin.x = minimum(BoundsMin.x, SweepMin.x);
+		BoundsMin.y = minimum(BoundsMin.y, SweepMin.y);
+		BoundsMax.x = maximum(BoundsMax.x, SweepMax.x);
+		BoundsMax.y = maximum(BoundsMax.y, SweepMax.y);
+
+		auto BodyIt = s_Box2D.m_BlockBodies.find(pBlock);
+		if(BodyIt == s_Box2D.m_BlockBodies.end())
+		{
+			BodyData.m_pBody = CreatePhysicalBlockBody(pBlock);
+			s_Box2D.m_BlockBodies.emplace(pBlock, BodyData.m_pBody);
+		}
+		else
+		{
+			BodyData.m_pBody = BodyIt->second;
+		}
+
+		const b2Vec2 BodyPos = BodyData.m_pBody->GetPosition();
+		const vec2 BodyPosPx(BodyPos.x * PhysScale, BodyPos.y * PhysScale);
+		if(length_squared(BodyPosPx - pBlock->m_Pos) > 4.0f || absolute(BodyData.m_pBody->GetAngle() - pBlock->m_Angle) > 0.08f)
+			BodyData.m_pBody->SetTransform(b2Vec2(pBlock->m_Pos.x * InvPhysScale, pBlock->m_Pos.y * InvPhysScale), pBlock->m_Angle);
+		BodyData.m_pBody->SetLinearVelocity(b2Vec2(pBlock->m_Vel.x * InvPhysScale, pBlock->m_Vel.y * InvPhysScale));
+		BodyData.m_pBody->SetAngularVelocity(pBlock->m_AngularVel);
+		BodyData.m_pBody->SetAwake(true);
+		BodyData.m_pBody->GetUserData().pointer = reinterpret_cast<uintptr_t>(pBlock);
 	}
 
 	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
@@ -1134,6 +1287,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	int MaxGy = (int)floor(BoundsMax.y / 32.0f);
 	const int GridWidth = MaxGx - MinGx + 1;
 	const int GridHeight = MaxGy - MinGy + 1;
+	EnsureMapStaticBodies(MinGx, MaxGx, MinGy, MaxGy);
 	std::vector<unsigned char> vStaticGrid;
 	if(GridWidth > 0 && GridHeight > 0)
 		vStaticGrid.resize((size_t)GridWidth * (size_t)GridHeight, 0);
@@ -1149,23 +1303,6 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
 					continue;
 				if(!pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient))
-					continue;
-				vStaticGrid[(size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx)] = 1;
-			}
-		}
-	}
-
-	if(!vStaticGrid.empty() && Collision()->GetWidth() > 0 && Collision()->GetHeight() > 0)
-	{
-		const int MapMinGx = std::clamp(MinGx, 0, Collision()->GetWidth() - 1);
-		const int MapMaxGx = std::clamp(MaxGx, 0, Collision()->GetWidth() - 1);
-		const int MapMinGy = std::clamp(MinGy, 0, Collision()->GetHeight() - 1);
-		const int MapMaxGy = std::clamp(MaxGy, 0, Collision()->GetHeight() - 1);
-		for(int Gy = MapMinGy; Gy <= MapMaxGy; Gy++)
-		{
-			for(int Gx = MapMinGx; Gx <= MapMaxGx; Gx++)
-			{
-				if(!Collision()->IsSolid(Gx * 32 + 16, Gy * 32 + 16))
 					continue;
 				vStaticGrid[(size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx)] = 1;
 			}
@@ -1192,43 +1329,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				Gx++;
 			}
 			const int RunEnd = Gx - 1;
-			const float RunWidth = (float)(RunEnd - RunStart + 1);
-			const float CenterX = ((float)(RunStart + RunEnd) * 16.0f + 16.0f) * InvPhysScale;
-			const float CenterY = ((float)Gy * 32.0f + 16.0f) * InvPhysScale;
-
-			b2BodyDef BodyDef;
-			BodyDef.type = b2_staticBody;
-			BodyDef.position.Set(CenterX, CenterY);
-			b2Body *pBody = World.CreateBody(&BodyDef);
-
-			b2PolygonShape Shape;
-			const float HalfWidth = RunWidth * 0.5f;
-			const float HalfHeight = 0.5f;
-			const float Bevel = minimum(0.10f, minimum(HalfWidth, HalfHeight) * 0.35f);
-			if(HalfWidth > Bevel + 0.01f && HalfHeight > Bevel + 0.01f)
-			{
-				b2Vec2 aVerts[8] = {
-					b2Vec2(-HalfWidth + Bevel, -HalfHeight),
-					b2Vec2(HalfWidth - Bevel, -HalfHeight),
-					b2Vec2(HalfWidth, -HalfHeight + Bevel),
-					b2Vec2(HalfWidth, HalfHeight - Bevel),
-					b2Vec2(HalfWidth - Bevel, HalfHeight),
-					b2Vec2(-HalfWidth + Bevel, HalfHeight),
-					b2Vec2(-HalfWidth, HalfHeight - Bevel),
-					b2Vec2(-HalfWidth, -HalfHeight + Bevel)};
-				Shape.Set(aVerts, 8);
-			}
-			else
-			{
-				Shape.SetAsBox(HalfWidth, HalfHeight);
-			}
-			b2FixtureDef FixtureDef;
-			FixtureDef.shape = &Shape;
-			FixtureDef.friction = 0.58f;
-			FixtureDef.restitution = 0.0f;
-			FixtureDef.filter.categoryBits = Box2DCategoryStatic;
-			FixtureDef.filter.maskBits = Box2DCategoryBlockSolver;
-			pBody->CreateFixture(&FixtureDef);
+			s_Box2D.m_vBuilderStaticBodies.push_back(CreateStaticRunBody(RunStart, RunEnd, Gy));
 		}
 	}
 
@@ -1458,6 +1559,12 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		pChar->SetVelocity(SolvedVel);
 		if(CharData.m_SupportedByBlock)
 			pChar->ResetJumps();
+	}
+
+	for(SCharacterBody &CharData : vCharacterBodies)
+	{
+		if(CharData.m_pBody)
+			World.DestroyBody(CharData.m_pBody);
 	}
 }
 
