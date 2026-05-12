@@ -1262,8 +1262,19 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		BodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pChar);
 		CharData.m_pBody = World.CreateBody(&BodyDef);
 
-		b2CircleShape Shape;
-		Shape.m_radius = (CCharacterCore::PhysicalSize() * 0.5f) * InvPhysScale;
+		b2PolygonShape Shape;
+		const float TeeHalf = (CCharacterCore::PhysicalSize() * 0.5f) * InvPhysScale;
+		const float TeeBevel = 3.0f * InvPhysScale;
+		b2Vec2 aTeeVerts[8] = {
+			b2Vec2(-TeeHalf + TeeBevel, -TeeHalf),
+			b2Vec2(TeeHalf - TeeBevel, -TeeHalf),
+			b2Vec2(TeeHalf, -TeeHalf + TeeBevel),
+			b2Vec2(TeeHalf, TeeHalf - TeeBevel),
+			b2Vec2(TeeHalf - TeeBevel, TeeHalf),
+			b2Vec2(-TeeHalf + TeeBevel, TeeHalf),
+			b2Vec2(-TeeHalf, TeeHalf - TeeBevel),
+			b2Vec2(-TeeHalf, -TeeHalf + TeeBevel)};
+		Shape.Set(aTeeVerts, 8);
 		b2FixtureDef FixtureDef;
 		FixtureDef.shape = &Shape;
 		FixtureDef.density = 1.0f;
