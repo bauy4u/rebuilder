@@ -460,13 +460,15 @@ bool CPhysicalBlock::IsHookable() const
 
 float CPhysicalBlock::GetPhysicsDensity() const
 {
-	return IsHookable() ? 0.72f : 1.0f;
+	return IsHookable() ? 0.55f : 1.0f;
 }
 
 float CPhysicalBlock::GetHookMassScale() const
 {
 	const float Cells = maximum((float)m_vLocalCells.size(), 1.0f);
-	return maximum(std::sqrt(Cells * GetPhysicsDensity()), 1.0f);
+	if(!IsHookable())
+		return maximum(std::sqrt(Cells * GetPhysicsDensity()), 1.0f);
+	return 0.62f + std::pow(maximum(Cells - 1.0f, 0.0f), 0.58f) * 0.34f;
 }
 
 void CPhysicalBlock::ClearHookAttachment(int ClientId)
@@ -632,6 +634,17 @@ void CPhysicalBlock::ResolvePhysicalBlockHooks()
 			pBlock->ClearHookAttachment(ClientId);
 	};
 
+	auto HookSegmentMayTouchBlock = [](CPhysicalBlock *pBlock, vec2 From, vec2 To) {
+		const float ReachSkin = 48.0f;
+		const vec2 SegmentMin(minimum(From.x, To.x), minimum(From.y, To.y));
+		const vec2 SegmentMax(maximum(From.x, To.x), maximum(From.y, To.y));
+		const vec2 BlockHalf = pBlock->m_Size * 0.5f + vec2(ReachSkin, ReachSkin);
+		const vec2 BlockMin = pBlock->m_Pos - BlockHalf;
+		const vec2 BlockMax = pBlock->m_Pos + BlockHalf;
+		return SegmentMax.x >= BlockMin.x && SegmentMin.x <= BlockMax.x &&
+		       SegmentMax.y >= BlockMin.y && SegmentMin.y <= BlockMax.y;
+	};
+
 	auto ApplyHookReaction = [&](CPhysicalBlock *pBlock, CCharacter *pChar, vec2 HookPos) {
 		const vec2 ToChar = pChar->GetPos() - HookPos;
 		const float Distance = length(ToChar);
@@ -643,7 +656,7 @@ void CPhysicalBlock::ResolvePhysicalBlockHooks()
 		const float Stretch = std::clamp((Distance - 46.0f) / 96.0f, 0.0f, 1.75f);
 		const float RelativePull = maximum(dot(RelativeVel, PullDir), 0.0f);
 		const float MassScale = pBlock->GetHookMassScale();
-		const float PullStrength = minimum(pChar->Tuning()->m_HookDragAccel * (0.30f + 0.22f * Stretch) + RelativePull * 0.025f, 2.6f);
+		const float PullStrength = minimum(pChar->Tuning()->m_HookDragAccel * (0.38f + 0.26f * Stretch) + RelativePull * 0.03f, 3.2f);
 		pBlock->ApplyImpulse(PullDir * (PullStrength / MassScale), HookPos);
 		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
 		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
@@ -708,6 +721,8 @@ void CPhysicalBlock::ResolvePhysicalBlockHooks()
 		float BestDistance = 10000000.0f;
 		for(CPhysicalBlock *pBlock : vHookBlocks)
 		{
+			if(!HookSegmentMayTouchBlock(pBlock, From, To))
+				continue;
 			if(pController && !pController->IsBlockVisibleTo(pBlock->m_OwnerId, ClientId))
 				continue;
 			vec2 HitPos;
