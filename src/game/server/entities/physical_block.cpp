@@ -1000,13 +1000,39 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		bool m_SupportedByBlock;
 		vec2 m_BlockNormal;
 	};
+	struct SStaticRunKey
+	{
+		int m_RunStart;
+		int m_RunEnd;
+		int m_Gy;
+
+		bool operator==(const SStaticRunKey &Other) const
+		{
+			return m_RunStart == Other.m_RunStart && m_RunEnd == Other.m_RunEnd && m_Gy == Other.m_Gy;
+		}
+	};
+	struct SStaticRunKeyHash
+	{
+		std::size_t operator()(const SStaticRunKey &Key) const
+		{
+			uint64_t Hash = (uint32_t)Key.m_RunStart;
+			Hash = (Hash * 1099511628211ULL) ^ (uint32_t)Key.m_RunEnd;
+			Hash = (Hash * 1099511628211ULL) ^ (uint32_t)Key.m_Gy;
+			return (std::size_t)Hash;
+		}
+	};
+	struct SStaticBodyCacheEntry
+	{
+		b2Body *m_pBody;
+		int m_LastUsedTick;
+	};
 	struct SPersistentBox2DState
 	{
 		std::unique_ptr<b2World> m_pWorld;
 		CCollision *m_pCollision = nullptr;
 		std::unordered_map<CPhysicalBlock *, b2Body *> m_BlockBodies;
-		std::unordered_map<int64_t, b2Body *> m_MapStaticBodiesByRun;
-		std::vector<b2Body *> m_vBuilderStaticBodies;
+		std::unordered_map<SStaticRunKey, SStaticBodyCacheEntry, SStaticRunKeyHash> m_MapStaticBodiesByRun;
+		std::unordered_map<SStaticRunKey, SStaticBodyCacheEntry, SStaticRunKeyHash> m_BuilderStaticBodiesByRun;
 	};
 
 	std::vector<SBlockBody> vBodies;
@@ -1035,9 +1061,9 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			for(auto &Entry : s_Box2D.m_BlockBodies)
 				s_Box2D.m_pWorld->DestroyBody(Entry.second);
 			s_Box2D.m_BlockBodies.clear();
-			for(b2Body *pBody : s_Box2D.m_vBuilderStaticBodies)
-				s_Box2D.m_pWorld->DestroyBody(pBody);
-			s_Box2D.m_vBuilderStaticBodies.clear();
+			for(auto &Entry : s_Box2D.m_BuilderStaticBodiesByRun)
+				s_Box2D.m_pWorld->DestroyBody(Entry.second.m_pBody);
+			s_Box2D.m_BuilderStaticBodiesByRun.clear();
 		}
 		return;
 	}
@@ -1048,6 +1074,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		s_Box2D = SPersistentBox2DState{};
 		s_Box2D.m_pWorld = std::make_unique<b2World>(b2Vec2(0.0f, 0.0f));
 		s_Box2D.m_pWorld->SetAllowSleeping(false);
+		s_Box2D.m_pWorld->SetWarmStarting(true);
+		s_Box2D.m_pWorld->SetContinuousPhysics(true);
 		s_Box2D.m_pCollision = Collision();
 	}
 
@@ -1094,10 +1122,6 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		return pBody;
 	};
 
-	auto MapRunKey = [](int RunStart, int RunEnd, int Gy) {
-		return ((int64_t)Gy << 42) ^ ((int64_t)RunStart << 21) ^ (int64_t)RunEnd;
-	};
-
 	auto EnsureMapStaticBodies = [&](int MinGx, int MaxGx, int MinGy, int MaxGy) {
 		if(!Collision() || Collision()->GetWidth() <= 0 || Collision()->GetHeight() <= 0)
 			return;
@@ -1123,11 +1147,28 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				while(RunEnd + 1 < Collision()->GetWidth() && Collision()->IsSolid((RunEnd + 1) * 32 + 16, Gy * 32 + 16))
 					RunEnd++;
 
-				const int64_t Key = MapRunKey(RunStart, RunEnd, Gy);
-				if(s_Box2D.m_MapStaticBodiesByRun.find(Key) == s_Box2D.m_MapStaticBodiesByRun.end())
-					s_Box2D.m_MapStaticBodiesByRun.emplace(Key, CreateStaticRunBody(RunStart, RunEnd, Gy));
+				const SStaticRunKey Key = {RunStart, RunEnd, Gy};
+				auto It = s_Box2D.m_MapStaticBodiesByRun.find(Key);
+				if(It == s_Box2D.m_MapStaticBodiesByRun.end())
+					s_Box2D.m_MapStaticBodiesByRun.emplace(Key, SStaticBodyCacheEntry{CreateStaticRunBody(RunStart, RunEnd, Gy), Server()->Tick()});
+				else
+					It->second.m_LastUsedTick = Server()->Tick();
 				Gx = RunEnd + 1;
 			}
+		}
+	};
+
+	auto PruneUnusedMapStaticBodies = [&]() {
+		const int KeepTicks = Server()->TickSpeed() * 10;
+		for(auto It = s_Box2D.m_MapStaticBodiesByRun.begin(); It != s_Box2D.m_MapStaticBodiesByRun.end();)
+		{
+			if(Server()->Tick() - It->second.m_LastUsedTick <= KeepTicks)
+			{
+				++It;
+				continue;
+			}
+			World.DestroyBody(It->second.m_pBody);
+			It = s_Box2D.m_MapStaticBodiesByRun.erase(It);
 		}
 	};
 
@@ -1224,10 +1265,6 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		return pBody;
 	};
 
-	for(b2Body *pBody : s_Box2D.m_vBuilderStaticBodies)
-		World.DestroyBody(pBody);
-	s_Box2D.m_vBuilderStaticBodies.clear();
-
 	std::unordered_set<CPhysicalBlock *> ActiveBlocks;
 	ActiveBlocks.reserve(vBodies.size());
 	for(const SBlockBody &BodyData : vBodies)
@@ -1288,6 +1325,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	const int GridWidth = MaxGx - MinGx + 1;
 	const int GridHeight = MaxGy - MinGy + 1;
 	EnsureMapStaticBodies(MinGx, MaxGx, MinGy, MaxGy);
+	PruneUnusedMapStaticBodies();
 	std::vector<unsigned char> vStaticGrid;
 	if(GridWidth > 0 && GridHeight > 0)
 		vStaticGrid.resize((size_t)GridWidth * (size_t)GridHeight, 0);
@@ -1309,6 +1347,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		}
 	}
 
+	std::unordered_set<SStaticRunKey, SStaticRunKeyHash> CurrentBuilderStaticRuns;
 	for(int Gy = MinGy; Gy <= MaxGy; Gy++)
 	{
 		for(int Gx = MinGx; Gx <= MaxGx;)
@@ -1329,8 +1368,21 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				Gx++;
 			}
 			const int RunEnd = Gx - 1;
-			s_Box2D.m_vBuilderStaticBodies.push_back(CreateStaticRunBody(RunStart, RunEnd, Gy));
+			const SStaticRunKey Key = {RunStart, RunEnd, Gy};
+			CurrentBuilderStaticRuns.insert(Key);
+			if(s_Box2D.m_BuilderStaticBodiesByRun.find(Key) == s_Box2D.m_BuilderStaticBodiesByRun.end())
+				s_Box2D.m_BuilderStaticBodiesByRun.emplace(Key, SStaticBodyCacheEntry{CreateStaticRunBody(RunStart, RunEnd, Gy), Server()->Tick()});
 		}
+	}
+	for(auto It = s_Box2D.m_BuilderStaticBodiesByRun.begin(); It != s_Box2D.m_BuilderStaticBodiesByRun.end();)
+	{
+		if(CurrentBuilderStaticRuns.find(It->first) != CurrentBuilderStaticRuns.end())
+		{
+			++It;
+			continue;
+		}
+		World.DestroyBody(It->second.m_pBody);
+		It = s_Box2D.m_BuilderStaticBodiesByRun.erase(It);
 	}
 
 	std::vector<SCharacterBody> vCharacterBodies;
@@ -1403,14 +1455,18 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			continue;
 		b2Body *pBodyA = pContact->GetFixtureA()->GetBody();
 		b2Body *pBodyB = pContact->GetFixtureB()->GetBody();
-		CEntity *pEntityA = reinterpret_cast<CEntity *>(pBodyA->GetUserData().pointer);
-		CEntity *pEntityB = reinterpret_cast<CEntity *>(pBodyB->GetUserData().pointer);
-		CCharacter *pCharA = dynamic_cast<CCharacter *>(pEntityA);
-		CCharacter *pCharB = dynamic_cast<CCharacter *>(pEntityB);
-		CPhysicalBlock *pBlockA = dynamic_cast<CPhysicalBlock *>(pEntityA);
-		CPhysicalBlock *pBlockB = dynamic_cast<CPhysicalBlock *>(pEntityB);
-		const bool StaticA = (pContact->GetFixtureA()->GetFilterData().categoryBits & Box2DCategoryStatic) != 0;
-		const bool StaticB = (pContact->GetFixtureB()->GetFilterData().categoryBits & Box2DCategoryStatic) != 0;
+		const uint16_t CategoryA = pContact->GetFixtureA()->GetFilterData().categoryBits;
+		const uint16_t CategoryB = pContact->GetFixtureB()->GetFilterData().categoryBits;
+		const bool StaticA = (CategoryA & Box2DCategoryStatic) != 0;
+		const bool StaticB = (CategoryB & Box2DCategoryStatic) != 0;
+		const bool CharacterA = (CategoryA & Box2DCategoryCharacter) != 0;
+		const bool CharacterB = (CategoryB & Box2DCategoryCharacter) != 0;
+		const bool BlockA = (CategoryA & (Box2DCategoryBlockSolver | Box2DCategoryBlockCharacter)) != 0;
+		const bool BlockB = (CategoryB & (Box2DCategoryBlockSolver | Box2DCategoryBlockCharacter)) != 0;
+		CCharacter *pCharA = CharacterA ? reinterpret_cast<CCharacter *>(pBodyA->GetUserData().pointer) : nullptr;
+		CCharacter *pCharB = CharacterB ? reinterpret_cast<CCharacter *>(pBodyB->GetUserData().pointer) : nullptr;
+		CPhysicalBlock *pBlockA = BlockA ? reinterpret_cast<CPhysicalBlock *>(pBodyA->GetUserData().pointer) : nullptr;
+		CPhysicalBlock *pBlockB = BlockB ? reinterpret_cast<CPhysicalBlock *>(pBodyB->GetUserData().pointer) : nullptr;
 
 		if((pBlockA && StaticB) || (pBlockB && StaticA))
 		{
