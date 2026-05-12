@@ -62,6 +62,7 @@ class CPhysicalBlock : public CEntity
 	void ApplySpeedup(vec2 Direction, float Force, int MaxSpeed, int Type);
 	void ApplyMapSpeedups();
 	void ApplyBuilderSpeedups();
+	void ApplyFlowingFreezeForces();
 	void StabilizeRotation(float Strength);
 	vec2 VelocityAt(vec2 Point) const;
 	bool ResolveObb(vec2 OtherPos, vec2 OtherSize, float OtherAngle, vec2 OtherVel, float OtherAngularVel, CPhysicalBlock *pOtherBlock);
@@ -85,6 +86,7 @@ public:
 	void SetVelocity(vec2 Vel) { m_Vel = Vel; }
 	vec2 GetSize() const { return m_Size; }
 	int GetBlockType() const { return m_BlockType; }
+	bool BlocksFlowAtGrid(int gx, int gy) const;
 };
 
 #endif // GAME_SERVER_ENTITIES_PHYSICAL_BLOCK_H

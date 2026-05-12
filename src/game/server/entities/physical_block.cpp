@@ -2,6 +2,7 @@
 
 #include "builder_block.h"
 #include "character.h"
+#include "flowing_freeze.h"
 
 #include <algorithm>
 #include <box2d/box2d.h>
@@ -70,6 +71,20 @@ void CPhysicalBlock::Reset()
 {
 	ClearAllHookAttachments(true);
 	m_MarkedForDestroy = true;
+}
+
+bool CPhysicalBlock::BlocksFlowAtGrid(int gx, int gy) const
+{
+	if(IsMarkedForDestroy())
+		return false;
+	const vec2 Pos(gx * 32.0f + 16.0f, gy * 32.0f + 16.0f);
+	const vec2 Local = RotateVector(Pos - m_Pos, -m_Angle);
+	for(vec2 Cell : m_vLocalCells)
+	{
+		if(absolute(Local.x - Cell.x) <= 16.0f && absolute(Local.y - Cell.y) <= 16.0f)
+			return true;
+	}
+	return false;
 }
 
 void CPhysicalBlock::InitializeShape(const std::vector<vec2> &vLocalCells)
@@ -588,6 +603,7 @@ void CPhysicalBlock::Tick()
 	m_Vel.y += Tuning()->m_Gravity;
 	ApplyMapSpeedups();
 	ApplyBuilderSpeedups();
+	ApplyFlowingFreezeForces();
 	m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
 	m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
 	m_AngularVel *= 0.992f;
@@ -1002,6 +1018,62 @@ void CPhysicalBlock::StabilizeRotation(float Strength)
 		m_Angle = TargetAngle;
 		m_AngularVel = 0.0f;
 	}
+}
+
+void CPhysicalBlock::ApplyFlowingFreezeForces()
+{
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+	if(!pController)
+		return;
+
+	vec2 FlowForce(0.0f, 0.0f);
+	float Samples = 0.0f;
+	float StrongSamples = 0.0f;
+	std::vector<uint64_t> vHandledCells;
+	auto SampleFreezeCell = [&](int Gx, int Gy, float Weight, bool BuoyantContact) {
+		if(Weight <= 0.0f)
+			return;
+		const uint64_t Key = CGameControllerBuilder::GridKey(Gx, Gy);
+		if(std::find(vHandledCells.begin(), vHandledCells.end(), Key) != vHandledCells.end())
+			return;
+		vHandledCells.push_back(Key);
+
+		CFlowingFreeze *pFreeze = pController->GetFlowingFreezeAtGrid(Gx, Gy);
+		if(!pFreeze)
+			return;
+		if(!pController->IsBlockVisibleTo(pFreeze->GetOwnerId(), m_OwnerId))
+			return;
+
+		const float Fill = 1.0f - minimum((float)pFreeze->GetLevel(), 6.0f) / 7.0f;
+		const vec2 Dir = pFreeze->GetFlowDir();
+		FlowForce += Dir * (0.18f + 0.18f * Fill) * Weight;
+		if(BuoyantContact || Dir.y > 0.35f)
+			StrongSamples += Weight;
+		Samples += Weight;
+	};
+
+	for(vec2 Cell : m_vLocalCells)
+	{
+		const vec2 WorldCell = m_Pos + RotateLocal(Cell);
+		const int Gx = (int)floor(WorldCell.x / 32.0f);
+		const int Gy = (int)floor(WorldCell.y / 32.0f);
+		SampleFreezeCell(Gx, Gy, 1.0f, true);
+		SampleFreezeCell(Gx, Gy + 1, 0.85f, true);
+		SampleFreezeCell(Gx - 1, Gy, 0.35f, false);
+		SampleFreezeCell(Gx + 1, Gy, 0.35f, false);
+	}
+
+	if(Samples <= 0.0f)
+		return;
+
+	const float Coverage = std::clamp((float)Samples / maximum((float)m_vLocalCells.size(), 1.0f), 0.0f, 1.0f);
+	const float StrongCoverage = std::clamp((float)StrongSamples / maximum((float)m_vLocalCells.size(), 1.0f), 0.0f, 1.0f);
+	m_Vel += FlowForce / Samples;
+	m_Vel.y -= Tuning()->m_Gravity * (0.72f * Coverage + 0.45f * StrongCoverage);
+	const float Drag = std::clamp(1.0f - 0.08f * Coverage, 0.84f, 1.0f);
+	m_Vel.x *= Drag;
+	m_Vel.y *= std::clamp(1.0f - 0.035f * Coverage, 0.90f, 1.0f);
+	m_AngularVel *= std::clamp(1.0f - 0.07f * Coverage, 0.86f, 1.0f);
 }
 
 vec2 CPhysicalBlock::VelocityAt(vec2 Point) const

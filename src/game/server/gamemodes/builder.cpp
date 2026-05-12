@@ -2003,19 +2003,26 @@ bool CGameControllerBuilder::CanFlowingFreezeOccupyGrid(int gx, int gy)
 		return false;
 	if(GetBlockAtGrid(gx, gy))
 		return false;
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
+		if(pBlock && pBlock->BlocksFlowAtGrid(gx, gy))
+			return false;
+	}
 	if(GetFlowingFreezeAtGrid(gx, gy))
 		return false;
 	return true;
 }
 
-bool CGameControllerBuilder::SpawnFlowingFreeze(int OwnerId, int gx, int gy, int Level)
+bool CGameControllerBuilder::SpawnFlowingFreeze(int OwnerId, int gx, int gy, int Level, vec2 FlowDir)
 {
 	if((int)m_FlowingFreezeGrid.size() >= MAX_FLOWING_FREEZE_CELLS)
 		return false;
 	if(!CanFlowingFreezeOccupyGrid(gx, gy))
 		return false;
 
-	CFlowingFreeze *pFreeze = new CFlowingFreeze(&GameServer()->m_World, vec2(gx * 32.0f + 16.0f, gy * 32.0f + 16.0f), OwnerId, Level);
+	CFlowingFreeze *pFreeze = new CFlowingFreeze(&GameServer()->m_World, vec2(gx * 32.0f + 16.0f, gy * 32.0f + 16.0f), OwnerId, Level, FlowDir);
 	RegisterFlowingFreeze(pFreeze);
 	return true;
 }

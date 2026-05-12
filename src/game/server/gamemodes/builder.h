@@ -194,7 +194,7 @@ public:
     void UnregisterFlowingFreeze(CFlowingFreeze *pFreeze);
     CFlowingFreeze *GetFlowingFreezeAtGrid(int gx, int gy);
     bool CanFlowingFreezeOccupyGrid(int gx, int gy);
-    bool SpawnFlowingFreeze(int OwnerId, int gx, int gy, int Level);
+    bool SpawnFlowingFreeze(int OwnerId, int gx, int gy, int Level, vec2 FlowDir = vec2(0.0f, 1.0f));
     void ClearPlayerFlowingFreeze(int ClientId);
     static uint64_t GridKey(int gx, int gy) { return ((uint64_t)(unsigned int)gx << 32) | (unsigned int)gy; }
     static uint64_t PosToGridKey(vec2 Pos) { return GridKey((int)Pos.x / 32, (int)Pos.y / 32); }

@@ -13,11 +13,12 @@
 static constexpr int FLOW_INTERVAL_TICKS = 20;
 static constexpr int MAX_FLOW_LEVEL = 6;
 
-CFlowingFreeze::CFlowingFreeze(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int Level) :
+CFlowingFreeze::CFlowingFreeze(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int Level, vec2 FlowDir) :
 	CEntity(pGameWorld, CGameWorld::ENTTYPE_FLAG, Pos, 16),
 	m_OwnerId(OwnerId),
 	m_Level(std::clamp(Level, 0, MAX_FLOW_LEVEL)),
-	m_NextFlowTick(0)
+	m_NextFlowTick(0),
+	m_FlowDir(length_squared(FlowDir) > 0.0001f ? normalize(FlowDir) : vec2(0.0f, 1.0f))
 {
 	for(int i = 0; i < 4; i++)
 		m_LaserIds[i] = Server()->SnapNewId();
@@ -43,7 +44,7 @@ void CFlowingFreeze::TryFlowTo(int Dx, int Dy, int Level)
 
 	const int Gx = (int)floor(m_Pos.x / 32.0f) + Dx;
 	const int Gy = (int)floor(m_Pos.y / 32.0f) + Dy;
-	pController->SpawnFlowingFreeze(m_OwnerId, Gx, Gy, Level);
+	pController->SpawnFlowingFreeze(m_OwnerId, Gx, Gy, Level, vec2((float)Dx, (float)Dy));
 }
 
 void CFlowingFreeze::Flow()
