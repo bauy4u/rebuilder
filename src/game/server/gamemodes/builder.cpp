@@ -507,16 +507,19 @@ bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Dir
 
 	CBuilderBlock *pBlock = IntersectActivatableBlock(ClientId, ProjStartPos, To);
 	int ActivatedBlocks = 0;
-	if(pBlock && pBlock->GetBlockType() == 0 && ActivatePhysicalBlock(ClientId, pBlock, &ActivatedBlocks))
+	const int ActivatableBlockType = pBlock ? pBlock->GetBlockType() : -1;
+	const vec2 ActivatableBlockPos = pBlock ? pBlock->GetPos() : vec2(0.0f, 0.0f);
+	if(pBlock && (ActivatableBlockType == 0 || ActivatableBlockType == 2) && ActivatePhysicalBlock(ClientId, pBlock, &ActivatedBlocks))
 	{
-		GameServer()->CreateHammerHit(pBlock->GetPos(), pChr->TeamMask());
+		const char *pBlockName = GetBlockTypeName(ActivatableBlockType);
+		GameServer()->CreateHammerHit(ActivatableBlockPos, pChr->TeamMask());
 		char aBuf[96];
-		str_format(aBuf, sizeof(aBuf), "已活化NOHOOK方块组: %d块", ActivatedBlocks);
+		str_format(aBuf, sizeof(aBuf), "已活化%s方块组: %d块", pBlockName, ActivatedBlocks);
 		GameServer()->SendChatTarget(ClientId, aBuf);
 	}
-	else if(pBlock && pBlock->GetBlockType() == 1 && ActivateFreezeFlow(ClientId, pBlock))
+	else if(pBlock && ActivatableBlockType == 1 && ActivateFreezeFlow(ClientId, pBlock))
 	{
-		GameServer()->CreateHammerHit(pBlock->GetPos(), pChr->TeamMask());
+		GameServer()->CreateHammerHit(ActivatableBlockPos, pChr->TeamMask());
 		GameServer()->SendChatTarget(ClientId, "已活化FREEZE流体");
 	}
 
@@ -534,7 +537,7 @@ CBuilderBlock *CGameControllerBuilder::IntersectActivatableBlock(int ClientId, v
 		CBuilderBlock *pBlock = Pair.second;
 		if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy())
 			continue;
-		if(pBlock->GetBlockType() != 0 && pBlock->GetBlockType() != 1)
+		if(pBlock->GetBlockType() != 0 && pBlock->GetBlockType() != 1 && pBlock->GetBlockType() != 2)
 			continue;
 		if(!IsBlockVisibleToSnap(ClientId, pBlock->GetPos(), pBlock->GetOwnerId()))
 			continue;
@@ -552,13 +555,14 @@ CBuilderBlock *CGameControllerBuilder::IntersectActivatableBlock(int ClientId, v
 
 bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks)
 {
-	if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || pBlock->GetBlockType() != 0)
+	if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || (pBlock->GetBlockType() != 0 && pBlock->GetBlockType() != 2))
 		return false;
 
+	const int BlockType = pBlock->GetBlockType();
 	std::set<CBuilderBlock *> Group = FindConnectedGroup(pBlock);
 	for(CBuilderBlock *pGroupBlock : Group)
 	{
-		if(!pGroupBlock || pGroupBlock->GetBlockType() != 0 || !IsBlockVisibleToSnap(ClientId, pGroupBlock->GetPos(), pGroupBlock->GetOwnerId()))
+		if(!pGroupBlock || pGroupBlock->GetBlockType() != BlockType || !IsBlockVisibleToSnap(ClientId, pGroupBlock->GetPos(), pGroupBlock->GetOwnerId()))
 			return false;
 	}
 
@@ -1390,7 +1394,7 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
         // 根据玩家当前模式发送相应的广播消息  
         else if(pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_LASER)
         {
-            GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n活化模式:激光命中NOHOOK方块组使其物理化", ClientId);
+            GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n活化模式:激光命中NOHOOK/HOOK方块组使其物理化", ClientId);
         }
         else if(IsInDemolishMode(ClientId))  
         {  

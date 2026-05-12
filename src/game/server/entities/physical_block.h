@@ -26,6 +26,8 @@ class CPhysicalBlock : public CEntity
 	std::vector<int> m_LaserIds;
 	vec2 m_aLastCharacterPos[MAX_CLIENTS];
 	bool m_aHasLastCharacterPos[MAX_CLIENTS];
+	vec2 m_aHookLocalPos[MAX_CLIENTS];
+	bool m_aHookedByCharacter[MAX_CLIENTS];
 
 	void InitializeShape(const std::vector<vec2> &vLocalCells);
 	bool HasLocalCellAt(vec2 LocalCell) const;
@@ -46,7 +48,14 @@ class CPhysicalBlock : public CEntity
 	vec2 ApplyBodyDeltaToPoint(vec2 PrevPoint, vec2 CurrentPoint) const;
 	vec2 ClampPointInsideBodyBounds(vec2 Pos) const;
 	bool IntersectBodyOutline(vec2 From, vec2 To, vec2 *pOutBefore) const;
+	bool IntersectHookSegment(vec2 From, vec2 To, vec2 *pOutHit) const;
 	bool ResolveCharacterOutlineContacts(vec2 PrevCharPos, vec2 *pCharPos, vec2 *pCharVel);
+	bool IsHookable() const;
+	float GetPhysicsDensity() const;
+	float GetHookMassScale() const;
+	void ClearHookAttachment(int ClientId);
+	void ClearAllHookAttachments(bool ReleaseCharacters);
+	void ResolvePhysicalBlockHooks();
 	bool TestSingleObb(vec2 SelfPos, vec2 SelfSize, float SelfAngle, vec2 OtherPos, vec2 OtherSize, float OtherAngle, vec2 *pNormal, float *pDepth) const;
 	bool TestObb(vec2 OtherPos, vec2 OtherSize, float OtherAngle, vec2 *pNormal, float *pDepth, vec2 *pSelfHitPos = nullptr, vec2 *pOtherHitPos = nullptr) const;
 	void ApplyImpulse(vec2 Impulse, vec2 ContactPoint);
@@ -69,7 +78,7 @@ public:
 	void Tick() override;
 	void TickDeferred() override;
 	void Snap(int SnappingClient) override;
-	void Reset() override { m_MarkedForDestroy = true; }
+	void Reset() override;
 	int GetOwnerId() const override { return m_OwnerId; }
 
 	vec2 GetVelocity() const { return m_Vel; }

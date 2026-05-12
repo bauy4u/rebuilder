@@ -52,6 +52,8 @@ CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, in
 	{
 		m_aLastCharacterPos[i] = vec2(0.0f, 0.0f);
 		m_aHasLastCharacterPos[i] = false;
+		m_aHookLocalPos[i] = vec2(0.0f, 0.0f);
+		m_aHookedByCharacter[i] = false;
 	}
 
 	GameWorld()->InsertEntity(this);
@@ -59,8 +61,15 @@ CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, in
 
 CPhysicalBlock::~CPhysicalBlock()
 {
+	ClearAllHookAttachments(true);
 	for(int Id : m_LaserIds)
 		Server()->SnapFreeId(Id);
+}
+
+void CPhysicalBlock::Reset()
+{
+	ClearAllHookAttachments(true);
+	m_MarkedForDestroy = true;
 }
 
 void CPhysicalBlock::InitializeShape(const std::vector<vec2> &vLocalCells)
@@ -426,6 +435,60 @@ bool CPhysicalBlock::IntersectBodyOutline(vec2 From, vec2 To, vec2 *pOutBefore) 
 	return true;
 }
 
+bool CPhysicalBlock::IntersectHookSegment(vec2 From, vec2 To, vec2 *pOutHit) const
+{
+	float BestT = 2.0f;
+	for(const auto &Edge : m_vLocalOutlineEdges)
+	{
+		const vec2 A = m_Pos + RotateLocal(Edge.first);
+		const vec2 B = m_Pos + RotateLocal(Edge.second);
+		float T = 0.0f;
+		if(IntersectSegments(From, To, A, B, &T) && T < BestT)
+			BestT = T;
+	}
+	if(BestT > 1.0f)
+		return false;
+	if(pOutHit)
+		*pOutHit = From + (To - From) * BestT;
+	return true;
+}
+
+bool CPhysicalBlock::IsHookable() const
+{
+	return m_BlockType == 2;
+}
+
+float CPhysicalBlock::GetPhysicsDensity() const
+{
+	return IsHookable() ? 0.72f : 1.0f;
+}
+
+float CPhysicalBlock::GetHookMassScale() const
+{
+	const float Cells = maximum((float)m_vLocalCells.size(), 1.0f);
+	return maximum(std::sqrt(Cells * GetPhysicsDensity()), 1.0f);
+}
+
+void CPhysicalBlock::ClearHookAttachment(int ClientId)
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return;
+	m_aHookedByCharacter[ClientId] = false;
+	m_aHookLocalPos[ClientId] = vec2(0.0f, 0.0f);
+}
+
+void CPhysicalBlock::ClearAllHookAttachments(bool ReleaseCharacters)
+{
+	for(int ClientId = 0; ClientId < MAX_CLIENTS; ClientId++)
+	{
+		if(!m_aHookedByCharacter[ClientId])
+			continue;
+		if(ReleaseCharacters && GameServer()->m_apPlayers[ClientId] && GameServer()->m_apPlayers[ClientId]->GetCharacter())
+			GameServer()->m_apPlayers[ClientId]->GetCharacter()->ReleaseHook();
+		ClearHookAttachment(ClientId);
+	}
+}
+
 bool CPhysicalBlock::ResolveCharacterOutlineContacts(vec2 PrevCharPos, vec2 *pCharPos, vec2 *pCharVel)
 {
 	if(!pCharPos || !pCharVel)
@@ -539,6 +602,140 @@ void CPhysicalBlock::Tick()
 void CPhysicalBlock::TickDeferred()
 {
 	ResolvePhysicalBlockCollisions();
+	ResolvePhysicalBlockHooks();
+}
+
+void CPhysicalBlock::ResolvePhysicalBlockHooks()
+{
+	static int s_LastHookSolveTick = -1;
+	if(s_LastHookSolveTick == Server()->Tick())
+		return;
+	s_LastHookSolveTick = Server()->Tick();
+
+	std::vector<CPhysicalBlock *> vHookBlocks;
+	vHookBlocks.reserve(32);
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
+		if(!pBlock || pBlock->IsMarkedForDestroy() || !pBlock->IsHookable())
+			continue;
+		vHookBlocks.push_back(pBlock);
+	}
+	if(vHookBlocks.empty())
+		return;
+
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+
+	auto ClearClientHooks = [&](int ClientId) {
+		for(CPhysicalBlock *pBlock : vHookBlocks)
+			pBlock->ClearHookAttachment(ClientId);
+	};
+
+	auto ApplyHookReaction = [&](CPhysicalBlock *pBlock, CCharacter *pChar, vec2 HookPos) {
+		const vec2 ToChar = pChar->GetPos() - HookPos;
+		const float Distance = length(ToChar);
+		if(Distance <= 46.0f || Distance < 0.001f)
+			return;
+
+		const vec2 PullDir = ToChar / Distance;
+		const vec2 RelativeVel = pChar->Core()->m_Vel - pBlock->VelocityAt(HookPos);
+		const float Stretch = std::clamp((Distance - 46.0f) / 96.0f, 0.0f, 1.75f);
+		const float RelativePull = maximum(dot(RelativeVel, PullDir), 0.0f);
+		const float MassScale = pBlock->GetHookMassScale();
+		const float PullStrength = minimum(pChar->Tuning()->m_HookDragAccel * (0.30f + 0.22f * Stretch) + RelativePull * 0.025f, 2.6f);
+		pBlock->ApplyImpulse(PullDir * (PullStrength / MassScale), HookPos);
+		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
+		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
+		pBlock->m_AngularVel = std::clamp(pBlock->m_AngularVel, -0.25f, 0.25f);
+	};
+
+	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+		pChar; pChar = (CCharacter *)pChar->TypeNext())
+	{
+		if(!pChar->IsAlive() || !pChar->GetPlayer())
+			continue;
+
+		const int ClientId = pChar->GetPlayer()->GetCid();
+		CCharacterCore Core = pChar->GetCore();
+		if(!pChar->m_Input.m_Hook || Core.m_HookState == HOOK_IDLE || Core.m_HookState == HOOK_RETRACTED)
+		{
+			ClearClientHooks(ClientId);
+			continue;
+		}
+		if(Core.HookedPlayer() != -1 || (Core.m_HookState != HOOK_FLYING && Core.m_HookState != HOOK_GRABBED))
+		{
+			ClearClientHooks(ClientId);
+			continue;
+		}
+
+		CPhysicalBlock *pAttachedBlock = nullptr;
+		for(CPhysicalBlock *pBlock : vHookBlocks)
+		{
+			if(pBlock->m_aHookedByCharacter[ClientId])
+			{
+				pAttachedBlock = pBlock;
+				break;
+			}
+		}
+
+		if(pAttachedBlock && Core.m_HookState == HOOK_GRABBED)
+		{
+			if(pController && !pController->IsBlockVisibleTo(pAttachedBlock->m_OwnerId, ClientId))
+			{
+				pChar->ReleaseHook();
+				ClearClientHooks(ClientId);
+				continue;
+			}
+
+			const vec2 HookPos = pAttachedBlock->m_Pos + pAttachedBlock->RotateLocal(pAttachedBlock->m_aHookLocalPos[ClientId]);
+			Core.m_HookPos = HookPos;
+			Core.SetHookedPlayer(-1);
+			pChar->SetCore(Core);
+			ApplyHookReaction(pAttachedBlock, pChar, HookPos);
+			continue;
+		}
+
+		const bool CanAttachNewPhysicalHook = Core.m_HookState == HOOK_FLYING || (!pAttachedBlock && Core.m_HookState == HOOK_GRABBED && Core.m_HookTick <= 2);
+		if(!CanAttachNewPhysicalHook || length_squared(Core.m_HookDir) < 0.0001f)
+			continue;
+
+		const vec2 HookDir = normalize(Core.m_HookDir);
+		const vec2 To = Core.m_HookPos;
+		const vec2 From = To - HookDir * pChar->Tuning()->m_HookFireSpeed;
+		CPhysicalBlock *pBestBlock = nullptr;
+		vec2 BestHit = To;
+		float BestDistance = 10000000.0f;
+		for(CPhysicalBlock *pBlock : vHookBlocks)
+		{
+			if(pController && !pController->IsBlockVisibleTo(pBlock->m_OwnerId, ClientId))
+				continue;
+			vec2 HitPos;
+			if(!pBlock->IntersectHookSegment(From, To, &HitPos))
+				continue;
+			const float HitDistance = distance(From, HitPos);
+			if(HitDistance < BestDistance)
+			{
+				BestDistance = HitDistance;
+				BestHit = HitPos;
+				pBestBlock = pBlock;
+			}
+		}
+
+		if(!pBestBlock)
+			continue;
+
+		ClearClientHooks(ClientId);
+		pBestBlock->m_aHookedByCharacter[ClientId] = true;
+		pBestBlock->m_aHookLocalPos[ClientId] = RotateVector(BestHit - pBestBlock->m_Pos, -pBestBlock->m_Angle);
+
+		Core.m_HookState = HOOK_GRABBED;
+		Core.SetHookedPlayer(-1);
+		Core.m_HookPos = BestHit;
+		Core.m_TriggeredEvents |= COREEVENT_HOOK_ATTACH_GROUND;
+		pChar->SetCore(Core);
+		GameServer()->CreateSound(BestHit, SOUND_HOOK_ATTACH_GROUND, pChar->TeamMask());
+	}
 }
 
 static float Cross(vec2 A, vec2 B)
@@ -1235,7 +1432,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 
 				b2FixtureDef FixtureDef;
 				FixtureDef.shape = &Shape;
-				FixtureDef.density = 1.0f;
+				FixtureDef.density = pBlock->GetPhysicsDensity();
 				FixtureDef.friction = 0.52f;
 				FixtureDef.restitution = 0.0f;
 				FixtureDef.filter.categoryBits = Box2DCategoryBlockSolver;
