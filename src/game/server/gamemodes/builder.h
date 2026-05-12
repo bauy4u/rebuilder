@@ -90,7 +90,6 @@ protected:
 
     // 分帧处理常量 (Phase 6)
     static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 2;
-    static constexpr int MAX_PHYSICAL_GROUP_BLOCKS = 32;
     static constexpr int MAX_FLOWING_FREEZE_CELLS = 512;
 
 
@@ -175,7 +174,7 @@ public:
     void StoreBlockOutline(CBuilderBlock *pLeader, const std::vector<std::pair<vec2, vec2>> &Edges);
     bool IsOutlineBoundsClipped(CBuilderBlock *pLeader, int SnappingClient);
     CBuilderBlock *IntersectActivatableBlock(int ClientId, vec2 From, vec2 To);
-    bool ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock);
+    bool ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks = nullptr);
     bool ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock);
     bool IntersectSegmentBox(vec2 From, vec2 To, vec2 Center, vec2 Size, float *pOutFraction) const;
     // 新增：门实体管理方法

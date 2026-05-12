@@ -506,10 +506,13 @@ bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Dir
 		To = BeforeCollisionPos;
 
 	CBuilderBlock *pBlock = IntersectActivatableBlock(ClientId, ProjStartPos, To);
-	if(pBlock && pBlock->GetBlockType() == 0 && ActivatePhysicalBlock(ClientId, pBlock))
+	int ActivatedBlocks = 0;
+	if(pBlock && pBlock->GetBlockType() == 0 && ActivatePhysicalBlock(ClientId, pBlock, &ActivatedBlocks))
 	{
 		GameServer()->CreateHammerHit(pBlock->GetPos(), pChr->TeamMask());
-		GameServer()->SendChatTarget(ClientId, "已活化NOHOOK方块组");
+		char aBuf[96];
+		str_format(aBuf, sizeof(aBuf), "已活化NOHOOK方块组: %d块", ActivatedBlocks);
+		GameServer()->SendChatTarget(ClientId, aBuf);
 	}
 	else if(pBlock && pBlock->GetBlockType() == 1 && ActivateFreezeFlow(ClientId, pBlock))
 	{
@@ -547,7 +550,7 @@ CBuilderBlock *CGameControllerBuilder::IntersectActivatableBlock(int ClientId, v
 	return pBestBlock;
 }
 
-bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock)
+bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks)
 {
 	if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || pBlock->GetBlockType() != 0)
 		return false;
@@ -557,13 +560,6 @@ bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *
 	{
 		if(!pGroupBlock || pGroupBlock->GetBlockType() != 0 || !IsBlockVisibleToSnap(ClientId, pGroupBlock->GetPos(), pGroupBlock->GetOwnerId()))
 			return false;
-	}
-	if((int)Group.size() > MAX_PHYSICAL_GROUP_BLOCKS)
-	{
-		char aBuf[96];
-		str_format(aBuf, sizeof(aBuf), "物理化方块组过大: %d/%d", (int)Group.size(), MAX_PHYSICAL_GROUP_BLOCKS);
-		GameServer()->SendChatTarget(ClientId, aBuf);
-		return false;
 	}
 
 	const vec2 Pos = pBlock->GetPos();
@@ -599,6 +595,8 @@ bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *
 	for(CBuilderBlock *pNeighbor : DirtyNeighbors)
 		MarkBlockGroupDirty(pNeighbor);
 	SetBlockGroupsDirty();
+	if(pActivatedBlocks)
+		*pActivatedBlocks = (int)Group.size();
 
 	dbg_msg("builder", "Player %d activated physical block group (%d blocks) at %.1f %.1f", ClientId, (int)Group.size(), Pos.x, Pos.y);
 	return true;
@@ -1392,7 +1390,7 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
         // 根据玩家当前模式发送相应的广播消息  
         else if(pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_LASER)
         {
-            GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n活化模式:激光命中孤立NOHOOK方块使其物理化", ClientId);
+            GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n活化模式:激光命中NOHOOK方块组使其物理化", ClientId);
         }
         else if(IsInDemolishMode(ClientId))  
         {  
