@@ -987,6 +987,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	{
 		CPhysicalBlock *m_pBlock;
 		b2Body *m_pBody;
+		bool m_HasStaticSupportContact;
+		bool m_HasStaticSideContact;
 	};
 	struct SCharacterBody
 	{
@@ -1005,7 +1007,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
 		if(!pBlock || pBlock->IsMarkedForDestroy())
 			continue;
-		vBodies.push_back({pBlock, nullptr});
+		vBodies.push_back({pBlock, nullptr, false, false});
 	}
 	if(vBodies.empty())
 		return;
@@ -1249,6 +1251,10 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	CharacterBodyByEntity.reserve(vCharacterBodies.size());
 	for(SCharacterBody &CharData : vCharacterBodies)
 		CharacterBodyByEntity.emplace(CharData.m_pChar, &CharData);
+	std::unordered_map<CPhysicalBlock *, SBlockBody *> BlockBodyByEntity;
+	BlockBodyByEntity.reserve(vBodies.size());
+	for(SBlockBody &BodyData : vBodies)
+		BlockBodyByEntity.emplace(BodyData.m_pBlock, &BodyData);
 
 	for(SCharacterBody &CharData : vCharacterBodies)
 	{
@@ -1302,6 +1308,26 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		CCharacter *pCharB = dynamic_cast<CCharacter *>(pEntityB);
 		CPhysicalBlock *pBlockA = dynamic_cast<CPhysicalBlock *>(pEntityA);
 		CPhysicalBlock *pBlockB = dynamic_cast<CPhysicalBlock *>(pEntityB);
+		const bool StaticA = (pContact->GetFixtureA()->GetFilterData().categoryBits & Box2DCategoryStatic) != 0;
+		const bool StaticB = (pContact->GetFixtureB()->GetFilterData().categoryBits & Box2DCategoryStatic) != 0;
+
+		if((pBlockA && StaticB) || (pBlockB && StaticA))
+		{
+			CPhysicalBlock *pBlock = pBlockA ? pBlockA : pBlockB;
+			auto BlockBodyIt = BlockBodyByEntity.find(pBlock);
+			if(BlockBodyIt != BlockBodyByEntity.end())
+			{
+				b2WorldManifold WorldManifold;
+				pContact->GetWorldManifold(&WorldManifold);
+				const b2Vec2 Normal = WorldManifold.normal;
+				const b2Vec2 NormalOnBlock = pBlockA ? b2Vec2(-Normal.x, -Normal.y) : Normal;
+				if(NormalOnBlock.y < -0.45f && absolute(NormalOnBlock.y) > absolute(NormalOnBlock.x))
+					BlockBodyIt->second->m_HasStaticSupportContact = true;
+				else if(absolute(NormalOnBlock.x) > 0.45f)
+					BlockBodyIt->second->m_HasStaticSideContact = true;
+			}
+		}
+
 		CCharacter *pChar = pCharA ? pCharA : pCharB;
 		CPhysicalBlock *pBlock = pBlockA ? pBlockA : pBlockB;
 		if(!pChar)
@@ -1366,11 +1392,19 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		const b2Vec2 BodyVel = BodyData.m_pBody->GetLinearVelocity();
 		const vec2 SolvedPos = vec2(BodyPos.x * PhysScale, BodyPos.y * PhysScale);
 		const float SolvedAngle = BodyData.m_pBody->GetAngle();
+		const vec2 StartVel = pBlock->m_Vel;
+		vec2 SolvedVel(BodyVel.x * PhysScale, BodyVel.y * PhysScale);
 
 		pBlock->m_Pos = SolvedPos;
 		pBlock->m_Angle = SolvedAngle;
 
-		pBlock->m_Vel = vec2(BodyVel.x * PhysScale, BodyVel.y * PhysScale);
+		if(BodyData.m_HasStaticSupportContact && !BodyData.m_HasStaticSideContact)
+		{
+			const float MaxSupportAccel = 1.35f + minimum(absolute(pBlock->m_AngularVel) * 10.0f, 1.4f);
+			const float DeltaX = std::clamp(SolvedVel.x - StartVel.x, -MaxSupportAccel, MaxSupportAccel);
+			SolvedVel.x = StartVel.x + DeltaX;
+		}
+		pBlock->m_Vel = SolvedVel;
 		pBlock->m_AngularVel = BodyData.m_pBody->GetAngularVelocity();
 		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
 		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
