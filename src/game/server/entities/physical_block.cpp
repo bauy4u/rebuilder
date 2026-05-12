@@ -23,6 +23,9 @@ static vec2 RotateVector(vec2 Local, float Angle);
 static vec2 ClosestPointOnSegment(vec2 Point, vec2 A, vec2 B, float *pT = nullptr);
 static bool IntersectSegments(vec2 A, vec2 B, vec2 C, vec2 D, float *pT);
 static constexpr float PHYSICAL_BLOCK_FIXTURE_SKIN = 0.04f;
+static constexpr int PHYSICAL_SOLVER_MAX_BODIES = 24;
+static constexpr int PHYSICAL_SOLVER_MAX_CELLS_PER_BODY = 96;
+static constexpr int PHYSICAL_SOLVER_MAX_STATIC_GRID_CELLS = 4096;
 
 CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int BlockType) :
 	CPhysicalBlock(pGameWorld, Pos, OwnerId, BlockType, std::vector<vec2>{vec2(0.0f, 0.0f)})
@@ -1360,15 +1363,69 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		std::unordered_map<SStaticRunKey, SStaticBodyCacheEntry, SStaticRunKeyHash> m_BuilderStaticBodiesByRun;
 	};
 
-	std::vector<SBlockBody> vBodies;
-	vBodies.reserve(64);
+	std::vector<vec2> vCharacterPositions;
+	vCharacterPositions.reserve(MAX_CLIENTS);
+	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+		pChar; pChar = (CCharacter *)pChar->TypeNext())
+	{
+		if(pChar->IsAlive() && pChar->GetPlayer())
+			vCharacterPositions.push_back(pChar->GetPos());
+	}
+
+	struct SBlockCandidate
+	{
+		CPhysicalBlock *m_pBlock;
+		float m_Priority;
+	};
+	std::vector<SBlockCandidate> vCandidates;
+	vCandidates.reserve(64);
 	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
 		pEnt; pEnt = pEnt->TypeNext())
 	{
 		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
 		if(!pBlock || pBlock->IsMarkedForDestroy())
 			continue;
-		vBodies.push_back({pBlock, nullptr, false, false});
+		if((int)pBlock->m_vLocalCells.size() > PHYSICAL_SOLVER_MAX_CELLS_PER_BODY)
+			continue;
+
+		const bool Moving = length_squared(pBlock->m_Vel) > 0.08f || absolute(pBlock->m_AngularVel) > 0.003f;
+		bool Hooked = false;
+		for(int ClientId = 0; ClientId < MAX_CLIENTS; ClientId++)
+		{
+			if(pBlock->m_aHookedByCharacter[ClientId])
+			{
+				Hooked = true;
+				break;
+			}
+		}
+
+		float BestDistanceSq = 100000000.0f;
+		for(vec2 CharPos : vCharacterPositions)
+			BestDistanceSq = minimum(BestDistanceSq, length_squared(CharPos - pBlock->m_Pos));
+		const float InterestRadius = maximum(maximum(pBlock->m_Size.x, pBlock->m_Size.y) + 640.0f, 960.0f);
+		const bool NearPlayer = vCharacterPositions.empty() || BestDistanceSq <= InterestRadius * InterestRadius;
+		if(!Moving && !Hooked && !NearPlayer)
+			continue;
+
+		float Priority = BestDistanceSq;
+		if(Moving)
+			Priority -= 1000000.0f;
+		if(Hooked)
+			Priority -= 2000000.0f;
+		vCandidates.push_back({pBlock, Priority});
+	}
+
+	std::sort(vCandidates.begin(), vCandidates.end(), [](const SBlockCandidate &A, const SBlockCandidate &B) {
+		return A.m_Priority < B.m_Priority;
+	});
+	if((int)vCandidates.size() > PHYSICAL_SOLVER_MAX_BODIES)
+		vCandidates.resize(PHYSICAL_SOLVER_MAX_BODIES);
+
+	std::vector<SBlockBody> vBodies;
+	vBodies.reserve(vCandidates.size());
+	for(const SBlockCandidate &Candidate : vCandidates)
+	{
+		vBodies.push_back({Candidate.m_pBlock, nullptr, false, false});
 	}
 
 	static constexpr float PhysScale = 32.0f;
@@ -1398,9 +1455,9 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	{
 		s_Box2D = SPersistentBox2DState{};
 		s_Box2D.m_pWorld = std::make_unique<b2World>(b2Vec2(0.0f, 0.0f));
-		s_Box2D.m_pWorld->SetAllowSleeping(false);
+		s_Box2D.m_pWorld->SetAllowSleeping(true);
 		s_Box2D.m_pWorld->SetWarmStarting(true);
-		s_Box2D.m_pWorld->SetContinuousPhysics(true);
+		s_Box2D.m_pWorld->SetContinuousPhysics(false);
 		s_Box2D.m_pCollision = Collision();
 	}
 
@@ -1506,7 +1563,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		BodyDef.angularVelocity = pBlock->m_AngularVel;
 		BodyDef.linearDamping = 0.01f;
 		BodyDef.angularDamping = 0.08f;
-		BodyDef.bullet = true;
+		BodyDef.bullet = false;
 		BodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pBlock);
 		b2Body *pBody = World.CreateBody(&BodyDef);
 
@@ -1649,13 +1706,15 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	int MaxGy = (int)floor(BoundsMax.y / 32.0f);
 	const int GridWidth = MaxGx - MinGx + 1;
 	const int GridHeight = MaxGy - MinGy + 1;
-	EnsureMapStaticBodies(MinGx, MaxGx, MinGy, MaxGy);
+	const bool StaticGridTooLarge = GridWidth <= 0 || GridHeight <= 0 || (int64_t)GridWidth * (int64_t)GridHeight > PHYSICAL_SOLVER_MAX_STATIC_GRID_CELLS;
+	if(!StaticGridTooLarge)
+		EnsureMapStaticBodies(MinGx, MaxGx, MinGy, MaxGy);
 	PruneUnusedMapStaticBodies();
 	std::vector<unsigned char> vStaticGrid;
-	if(GridWidth > 0 && GridHeight > 0)
+	if(!StaticGridTooLarge)
 		vStaticGrid.resize((size_t)GridWidth * (size_t)GridHeight, 0);
 
-	if(pController)
+	if(pController && !StaticGridTooLarge)
 	{
 		const int VisibilityClient = vBodies[0].m_pBlock->m_OwnerId >= 0 && vBodies[0].m_pBlock->m_OwnerId < MAX_CLIENTS ? vBodies[0].m_pBlock->m_OwnerId : SERVER_DEMO_CLIENT;
 		for(int Gy = MinGy; Gy <= MaxGy; Gy++)
@@ -1673,30 +1732,33 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	}
 
 	std::unordered_set<SStaticRunKey, SStaticRunKeyHash> CurrentBuilderStaticRuns;
-	for(int Gy = MinGy; Gy <= MaxGy; Gy++)
+	if(!StaticGridTooLarge)
 	{
-		for(int Gx = MinGx; Gx <= MaxGx;)
+		for(int Gy = MinGy; Gy <= MaxGy; Gy++)
 		{
-			const size_t GridIndex = (size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx);
-			if(vStaticGrid.empty() || !vStaticGrid[GridIndex])
+			for(int Gx = MinGx; Gx <= MaxGx;)
 			{
-				Gx++;
-				continue;
-			}
+				const size_t GridIndex = (size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx);
+				if(vStaticGrid.empty() || !vStaticGrid[GridIndex])
+				{
+					Gx++;
+					continue;
+				}
 
-			const int RunStart = Gx;
-			while(Gx <= MaxGx)
-			{
-				const size_t RunIndex = (size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx);
-				if(!vStaticGrid[RunIndex])
-					break;
-				Gx++;
+				const int RunStart = Gx;
+				while(Gx <= MaxGx)
+				{
+					const size_t RunIndex = (size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx);
+					if(!vStaticGrid[RunIndex])
+						break;
+					Gx++;
+				}
+				const int RunEnd = Gx - 1;
+				const SStaticRunKey Key = {RunStart, RunEnd, Gy};
+				CurrentBuilderStaticRuns.insert(Key);
+				if(s_Box2D.m_BuilderStaticBodiesByRun.find(Key) == s_Box2D.m_BuilderStaticBodiesByRun.end())
+					s_Box2D.m_BuilderStaticBodiesByRun.emplace(Key, SStaticBodyCacheEntry{CreateStaticRunBody(RunStart, RunEnd, Gy), Server()->Tick()});
 			}
-			const int RunEnd = Gx - 1;
-			const SStaticRunKey Key = {RunStart, RunEnd, Gy};
-			CurrentBuilderStaticRuns.insert(Key);
-			if(s_Box2D.m_BuilderStaticBodiesByRun.find(Key) == s_Box2D.m_BuilderStaticBodiesByRun.end())
-				s_Box2D.m_BuilderStaticBodiesByRun.emplace(Key, SStaticBodyCacheEntry{CreateStaticRunBody(RunStart, RunEnd, Gy), Server()->Tick()});
 		}
 	}
 	for(auto It = s_Box2D.m_BuilderStaticBodiesByRun.begin(); It != s_Box2D.m_BuilderStaticBodiesByRun.end();)
@@ -1742,7 +1804,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		BodyDef.position.Set(pChar->GetPos().x * InvPhysScale, pChar->GetPos().y * InvPhysScale);
 		BodyDef.linearVelocity.Set(pChar->Core()->m_Vel.x * InvPhysScale, pChar->Core()->m_Vel.y * InvPhysScale);
 		BodyDef.fixedRotation = true;
-		BodyDef.bullet = true;
+		BodyDef.bullet = false;
 		BodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pChar);
 		CharData.m_pBody = World.CreateBody(&BodyDef);
 
@@ -1769,10 +1831,10 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		CharData.m_pBody->CreateFixture(&FixtureDef);
 	}
 
-	static constexpr int SubSteps = 4;
+	static constexpr int SubSteps = 2;
 	static constexpr float TimeStep = 1.0f / (float)SubSteps;
 	for(int i = 0; i < SubSteps; i++)
-		World.Step(TimeStep, 12, 8);
+		World.Step(TimeStep, 8, 3);
 
 	for(b2Contact *pContact = World.GetContactList(); pContact; pContact = pContact->GetNext())
 	{
