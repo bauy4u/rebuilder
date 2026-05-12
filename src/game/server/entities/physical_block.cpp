@@ -648,16 +648,18 @@ void CPhysicalBlock::ResolvePhysicalBlockHooks()
 	auto ApplyHookReaction = [&](CPhysicalBlock *pBlock, CCharacter *pChar, vec2 HookPos) {
 		const vec2 ToChar = pChar->GetPos() - HookPos;
 		const float Distance = length(ToChar);
-		if(Distance <= 46.0f || Distance < 0.001f)
+		if(Distance <= CCharacterCore::PhysicalSize() * 1.5f || Distance < 0.001f)
 			return;
 
 		const vec2 PullDir = ToChar / Distance;
-		const vec2 RelativeVel = pChar->Core()->m_Vel - pBlock->VelocityAt(HookPos);
-		const float Stretch = std::clamp((Distance - 46.0f) / 96.0f, 0.0f, 1.75f);
-		const float RelativePull = maximum(dot(RelativeVel, PullDir), 0.0f);
 		const float MassScale = pBlock->GetHookMassScale();
-		const float PullStrength = minimum(pChar->Tuning()->m_HookDragAccel * (0.30f + 0.22f * Stretch) + RelativePull * 0.025f, 2.6f);
-		pBlock->ApplyImpulse(PullDir * (PullStrength / MassScale), HookPos);
+		const float HookAccel = pChar->Tuning()->m_HookDragAccel * (Distance / pChar->Tuning()->m_HookLength);
+		const float DragSpeed = pChar->Tuning()->m_HookDragSpeed * maximum(MassScale, 1.0f);
+		const vec2 OldVel = pBlock->m_Vel;
+		vec2 NewVel;
+		NewVel.x = SaturatedAdd(-DragSpeed, DragSpeed, OldVel.x, HookAccel * PullDir.x * 1.5f / MassScale);
+		NewVel.y = SaturatedAdd(-DragSpeed, DragSpeed, OldVel.y, HookAccel * PullDir.y * 1.5f / MassScale);
+		pBlock->ApplyImpulse(NewVel - OldVel, HookPos);
 		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
 		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
 		pBlock->m_AngularVel = std::clamp(pBlock->m_AngularVel, -0.25f, 0.25f);
