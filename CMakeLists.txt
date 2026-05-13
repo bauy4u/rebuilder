@@ -2746,6 +2746,8 @@ if(SERVER)
     entities/block_selector.h
     entities/builder_block.cpp
     entities/builder_block.h
+    entities/builder_rope.cpp
+    entities/builder_rope.h
     entities/builderpreview.cpp
     entities/builderpreview.h
     entities/character.cpp

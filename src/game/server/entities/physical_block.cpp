@@ -87,6 +87,26 @@ bool CPhysicalBlock::BlocksFlowAtGrid(int gx, int gy) const
 	return false;
 }
 
+bool CPhysicalBlock::IntersectRopeSegment(vec2 From, vec2 To, vec2 *pOutHit) const
+{
+	return IntersectHookSegment(From, To, pOutHit);
+}
+
+vec2 CPhysicalBlock::WorldToLocalAnchor(vec2 Pos) const
+{
+	return RotateVector(Pos - m_Pos, -m_Angle);
+}
+
+vec2 CPhysicalBlock::LocalAnchorToWorld(vec2 Local) const
+{
+	return m_Pos + RotateLocal(Local);
+}
+
+void CPhysicalBlock::ApplyRopeForce(vec2 LocalAnchor, vec2 Force)
+{
+	ApplyImpulse(Force, LocalAnchorToWorld(LocalAnchor));
+}
+
 void CPhysicalBlock::InitializeShape(const std::vector<vec2> &vLocalCells)
 {
 	m_vLocalCells.clear();

@@ -87,6 +87,10 @@ public:
 	vec2 GetSize() const { return m_Size; }
 	int GetBlockType() const { return m_BlockType; }
 	bool BlocksFlowAtGrid(int gx, int gy) const;
+	bool IntersectRopeSegment(vec2 From, vec2 To, vec2 *pOutHit) const;
+	vec2 WorldToLocalAnchor(vec2 Pos) const;
+	vec2 LocalAnchorToWorld(vec2 Local) const;
+	void ApplyRopeForce(vec2 LocalAnchor, vec2 Force);
 };
 
 #endif // GAME_SERVER_ENTITIES_PHYSICAL_BLOCK_H

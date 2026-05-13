@@ -10,6 +10,7 @@
 #include <game/generated/server_data.h>
 #include <game/version.h>  
 #include "../entities/builder_block.h"  
+#include "../entities/builder_rope.h"
 #include "../entities/demolish_preview.h"
 #include "../entities/flowing_freeze.h"
 #include "../entities/physical_block.h"
@@ -91,6 +92,8 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) 
 		m_aPlayerPrevPrevWeapon[i] = 0;
 		m_aPlayerPhysicalDebug[i] = false;
 		m_aPlayerSuppressPlacementUntilFireRelease[i] = false;
+		m_aPlayerHasRopeAnchor[i] = false;
+		m_aPlayerRopeAnchor[i] = SBuilderRopeAnchor();
 		for(int j = 0; j < 3; j++) m_aPlayerStageLaserIds[i][j] = -1;
 
     }  
@@ -130,12 +133,14 @@ void CGameControllerBuilder::OnCharacterSpawn(class CCharacter *pChr)
     {  
         int ClientId = pChr->GetPlayer()->GetCid();  
         pChr->GiveWeapon(WEAPON_LASER);
+        pChr->GiveWeapon(WEAPON_SHOTGUN);
           
         // 重置玩家状态  
         m_aPlayerLastWeapon[ClientId] = WEAPON_GUN;  
         m_aPlayerInBuildMode[ClientId] = true;  
         m_aPlayerInDemolishMode[ClientId] = false;
 	m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
+        m_aPlayerHasRopeAnchor[ClientId] = false;
 	    m_aPlayerBroadcastTick[ClientId] = 0;  
         m_aPlayerSelectionExitTick[ClientId] = 0;
           
@@ -161,6 +166,8 @@ void CGameControllerBuilder::OnPlayerConnect(class CPlayer *pPlayer)
     m_aPlayerBroadcastTick[ClientId] = 0;  
     m_aPlayerSelectionExitTick[ClientId] = 0;
     m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
+    m_aPlayerHasRopeAnchor[ClientId] = false;
+    m_aPlayerRopeAnchor[ClientId] = SBuilderRopeAnchor();
       
     // 发送欢迎消息   
 }  
@@ -177,6 +184,7 @@ void CGameControllerBuilder::OnPlayerDisconnect(class CPlayer *pPlayer, const ch
     m_aPlayerLastWeapon[ClientId] = WEAPON_GUN;  
     m_aPlayerInBuildMode[ClientId] = false;  
     m_aPlayerInDemolishMode[ClientId] = false;
+    m_aPlayerHasRopeAnchor[ClientId] = false;
     m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
     m_aPlayerBroadcastTick[ClientId] = 0;
     m_aPlayerSelectionExitTick[ClientId] = 0;
@@ -504,7 +512,11 @@ void CGameControllerBuilder::OnPreviewEntityDestroyed(int ClientId, CPreviewable
 
 bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Direction, vec2 ProjStartPos)
 {
-	if(!pChr || !pChr->GetPlayer() || Weapon != WEAPON_LASER)
+	if(!pChr || !pChr->GetPlayer())
+		return false;
+	if(Weapon == WEAPON_SHOTGUN)
+		return HandleRopeToolFire(pChr, Direction, ProjStartPos);
+	if(Weapon != WEAPON_LASER)
 		return false;
 
 	const int ClientId = pChr->GetPlayer()->GetCid();
@@ -537,6 +549,144 @@ bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Dir
 	}
 
 	GameServer()->CreateSound(pChr->GetPos(), SOUND_LASER_FIRE, pChr->TeamMask());
+	return true;
+}
+
+bool CGameControllerBuilder::GetRopeAimTarget(int ClientId, SBuilderRopeAnchor *pAnchor, char *pLabel, int LabelSize)
+{
+	CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
+	if(!pPlayer || !pPlayer->GetCharacter())
+		return false;
+	return GetRopeAimTargetFromCharacter(pPlayer->GetCharacter(), pAnchor, pLabel, LabelSize);
+}
+
+bool CGameControllerBuilder::GetRopeAimTargetFromCharacter(CCharacter *pChr, SBuilderRopeAnchor *pAnchor, char *pLabel, int LabelSize)
+{
+	if(!pChr || !pChr->GetPlayer())
+		return false;
+
+	vec2 Direction = vec2(pChr->GetCore().m_Input.m_TargetX, pChr->GetCore().m_Input.m_TargetY);
+	if(length_squared(Direction) <= 0.0001f)
+		Direction = vec2(1.0f, 0.0f);
+	else
+		Direction = normalize(Direction);
+
+	const int ClientId = pChr->GetPlayer()->GetCid();
+	const float Reach = pChr->Tuning()->m_LaserReach;
+	const vec2 From = pChr->GetPos() + Direction * pChr->GetProximityRadius() * 0.75f;
+	const vec2 To = From + Direction * Reach;
+
+	bool Found = false;
+	float BestDist = Reach + 1.0f;
+	SBuilderRopeAnchor BestAnchor;
+	char aBestLabel[32] = "";
+
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
+		if(!pBlock || pBlock->IsMarkedForDestroy())
+			continue;
+		if(!IsBlockVisibleTo(pBlock->GetOwnerId(), ClientId))
+			continue;
+		vec2 Hit;
+		if(!pBlock->IntersectRopeSegment(From, To, &Hit))
+			continue;
+		const float Dist = distance(From, Hit);
+		if(Dist >= BestDist)
+			continue;
+		BestDist = Dist;
+		BestAnchor = SBuilderRopeAnchor();
+		BestAnchor.m_Type = ERopeAnchorType::PHYSICAL_BLOCK;
+		BestAnchor.m_Pos = Hit;
+		BestAnchor.m_pBlock = pBlock;
+		BestAnchor.m_LocalPos = pBlock->WorldToLocalAnchor(Hit);
+		BestAnchor.m_BlockOwner = pBlock->GetOwnerId();
+		BestAnchor.m_BlockType = pBlock->GetBlockType();
+		str_copy(aBestLabel, pBlock->GetBlockType() == 2 ? "phyHOOK" : "phyNOHOOK");
+		Found = true;
+	}
+
+	vec2 CollisionPos;
+	vec2 BeforeCollisionPos;
+	if(GameServer()->Collision()->IntersectLine(From, To, &CollisionPos, &BeforeCollisionPos))
+	{
+		const float Dist = distance(From, CollisionPos);
+		if(Dist < BestDist)
+		{
+			BestDist = Dist;
+			BestAnchor = SBuilderRopeAnchor();
+			BestAnchor.m_Type = ERopeAnchorType::GROUND;
+			BestAnchor.m_Pos = BeforeCollisionPos;
+			str_copy(aBestLabel, "地面");
+			Found = true;
+		}
+	}
+
+	if(!Found)
+		return false;
+	if(pAnchor)
+		*pAnchor = BestAnchor;
+	if(pLabel && LabelSize > 0)
+		str_copy(pLabel, aBestLabel, LabelSize);
+	return true;
+}
+
+bool CGameControllerBuilder::HandleRopeToolFire(CCharacter *pChr, vec2 Direction, vec2 ProjStartPos)
+{
+	const int ClientId = pChr->GetPlayer()->GetCid();
+	SBuilderRopeAnchor Anchor;
+	char aLabel[32];
+	if(!GetRopeAimTargetFromCharacter(pChr, &Anchor, aLabel, sizeof(aLabel)))
+	{
+		GameServer()->SendChatTarget(ClientId, "绳索工具未命中可连接目标");
+		GameServer()->CreateSound(pChr->GetPos(), SOUND_SHOTGUN_FIRE, pChr->TeamMask());
+		return true;
+	}
+
+	if(!m_aPlayerHasRopeAnchor[ClientId])
+	{
+		m_aPlayerRopeAnchor[ClientId] = Anchor;
+		m_aPlayerHasRopeAnchor[ClientId] = true;
+		char aBuf[96];
+		str_format(aBuf, sizeof(aBuf), "绳索A端已连接到[%s]", aLabel);
+		GameServer()->SendChatTarget(ClientId, aBuf);
+		GameServer()->CreateHammerHit(Anchor.m_Pos, pChr->TeamMask());
+		GameServer()->CreateSound(pChr->GetPos(), SOUND_SHOTGUN_FIRE, pChr->TeamMask());
+		SendImmediateBroadcast(ClientId);
+		return true;
+	}
+
+	vec2 PosA;
+	vec2 PosB = Anchor.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && Anchor.m_pBlock ? Anchor.m_pBlock->LocalAnchorToWorld(Anchor.m_LocalPos) : Anchor.m_Pos;
+	SBuilderRopeAnchor AnchorA = m_aPlayerRopeAnchor[ClientId];
+	bool ValidA = false;
+	if(AnchorA.m_Type == ERopeAnchorType::GROUND)
+	{
+		PosA = AnchorA.m_Pos;
+		ValidA = true;
+	}
+	else if(AnchorA.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && AnchorA.m_pBlock && !AnchorA.m_pBlock->IsMarkedForDestroy())
+	{
+		PosA = AnchorA.m_pBlock->LocalAnchorToWorld(AnchorA.m_LocalPos);
+		ValidA = true;
+	}
+	if(!ValidA || distance(PosA, PosB) < 16.0f)
+	{
+		m_aPlayerHasRopeAnchor[ClientId] = false;
+		GameServer()->SendChatTarget(ClientId, "绳索A端失效，已取消");
+		GameServer()->CreateSound(pChr->GetPos(), SOUND_SHOTGUN_FIRE, pChr->TeamMask());
+		SendImmediateBroadcast(ClientId);
+		return true;
+	}
+
+	new CBuilderRope(&GameServer()->m_World, ClientId, AnchorA, Anchor);
+	m_aPlayerHasRopeAnchor[ClientId] = false;
+	GameServer()->CreateHammerHit(PosA, pChr->TeamMask());
+	GameServer()->CreateHammerHit(PosB, pChr->TeamMask());
+	GameServer()->CreateSound(pChr->GetPos(), SOUND_SHOTGUN_FIRE, pChr->TeamMask());
+	GameServer()->SendChatTarget(ClientId, "绳索已连接");
+	SendImmediateBroadcast(ClientId);
 	return true;
 }
 
@@ -1455,6 +1605,14 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
         else if(pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_LASER)
         {
             GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n活化模式:激光命中NOHOOK/HOOK方块组使其物理化", ClientId);
+        }
+        else if(pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_SHOTGUN)
+        {
+            char aTarget[32] = "无目标";
+            GetRopeAimTarget(ClientId, nullptr, aTarget, sizeof(aTarget));
+            char aBuf[256];
+            str_format(aBuf, sizeof(aBuf), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n绳索工具:向[%s]发射绳索%s端", aTarget, m_aPlayerHasRopeAnchor[ClientId] ? "B" : "A");
+            GameServer()->SendBroadcast(aBuf, ClientId);
         }
         else if(IsInDemolishMode(ClientId))  
         {  

@@ -3,6 +3,7 @@
 #define GAME_SERVER_GAMEMODES_BUILDER_H  
   
 #include "DDRace.h"  
+#include "../entities/builder_rope.h"
 #include <vector>
 #include <set>
 #include <utility> 
@@ -46,6 +47,8 @@ protected:
 	int m_aPlayerStageLaserIds[MAX_CLIENTS][3];
 	bool m_aPlayerPhysicalDebug[MAX_CLIENTS];
 	bool m_aPlayerSuppressPlacementUntilFireRelease[MAX_CLIENTS];
+	bool m_aPlayerHasRopeAnchor[MAX_CLIENTS];
+	SBuilderRopeAnchor m_aPlayerRopeAnchor[MAX_CLIENTS];
 	
 
     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
@@ -179,6 +182,9 @@ public:
     bool ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks = nullptr);
     bool ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks = nullptr);
     bool IntersectSegmentBox(vec2 From, vec2 To, vec2 Center, vec2 Size, float *pOutFraction) const;
+	bool GetRopeAimTarget(int ClientId, SBuilderRopeAnchor *pAnchor, char *pLabel, int LabelSize);
+	bool GetRopeAimTargetFromCharacter(class CCharacter *pChr, SBuilderRopeAnchor *pAnchor, char *pLabel, int LabelSize);
+	bool HandleRopeToolFire(class CCharacter *pChr, vec2 Direction, vec2 ProjStartPos);
     // 新增：门实体管理方法
     void CreateDoorForBlock(CBuilderBlock* pBlock);
     void RemoveDoorForBlock(CBuilderBlock* pBlock);
