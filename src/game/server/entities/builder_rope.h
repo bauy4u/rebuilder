@@ -6,11 +6,13 @@
 #include <vector>
 
 class CPhysicalBlock;
+class CBuilderBlock;
 
 enum class ERopeAnchorType
 {
 	NONE = 0,
 	GROUND,
+	BUILDER_BLOCK,
 	PHYSICAL_BLOCK,
 };
 
@@ -19,6 +21,7 @@ struct SBuilderRopeAnchor
 	ERopeAnchorType m_Type = ERopeAnchorType::NONE;
 	vec2 m_Pos = vec2(0.0f, 0.0f);
 	CPhysicalBlock *m_pBlock = nullptr;
+	CBuilderBlock *m_pBuilderBlock = nullptr;
 	vec2 m_LocalPos = vec2(0.0f, 0.0f);
 	int m_BlockOwner = -1;
 	int m_BlockType = -1;
@@ -49,6 +52,8 @@ public:
 	void Tick() override;
 	void Snap(int SnappingClient) override;
 	int GetOwnerId() const override { return m_OwnerId; }
+
+	static bool GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos);
 };
 
 #endif // GAME_SERVER_ENTITIES_BUILDER_ROPE_H

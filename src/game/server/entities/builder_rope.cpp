@@ -36,7 +36,17 @@ CBuilderRope::~CBuilderRope()
 
 bool CBuilderRope::GetAnchorPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos) const
 {
+	return GetAnchorWorldPos(Anchor, pOutPos);
+}
+
+bool CBuilderRope::GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos)
+{
 	if(Anchor.m_Type == ERopeAnchorType::GROUND)
+	{
+		*pOutPos = Anchor.m_Pos;
+		return true;
+	}
+	if(Anchor.m_Type == ERopeAnchorType::BUILDER_BLOCK)
 	{
 		*pOutPos = Anchor.m_Pos;
 		return true;
@@ -63,6 +73,10 @@ bool CBuilderRope::IsVisibleTo(int SnappingClient)
 	if(m_AnchorA.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
 		return false;
 	if(m_AnchorB.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorA.m_Type == ERopeAnchorType::BUILDER_BLOCK && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorB.m_Type == ERopeAnchorType::BUILDER_BLOCK && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
 		return false;
 	return true;
 }

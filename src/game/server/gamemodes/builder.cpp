@@ -607,6 +607,33 @@ bool CGameControllerBuilder::GetRopeAimTargetFromCharacter(CCharacter *pChr, SBu
 		Found = true;
 	}
 
+	for(auto &Pair : m_BlockGrid)
+	{
+		CBuilderBlock *pBlock = Pair.second;
+		if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
+			continue;
+		if(!IsBlockVisibleTo(pBlock->GetOwnerId(), ClientId))
+			continue;
+
+		float Fraction = 0.0f;
+		if(!IntersectSegmentBox(From, To, pBlock->GetPos(), vec2(32.0f, 32.0f), &Fraction))
+			continue;
+		const float Dist = distance(From, To) * Fraction;
+		if(Dist >= BestDist)
+			continue;
+
+		const vec2 Hit = From + (To - From) * Fraction;
+		BestDist = Dist;
+		BestAnchor = SBuilderRopeAnchor();
+		BestAnchor.m_Type = ERopeAnchorType::BUILDER_BLOCK;
+		BestAnchor.m_Pos = Hit;
+		BestAnchor.m_pBuilderBlock = pBlock;
+		BestAnchor.m_BlockOwner = pBlock->GetOwnerId();
+		BestAnchor.m_BlockType = pBlock->GetBlockType();
+		str_copy(aBestLabel, GetBlockTypeName(pBlock->GetBlockType()));
+		Found = true;
+	}
+
 	vec2 CollisionPos;
 	vec2 BeforeCollisionPos;
 	if(GameServer()->Collision()->IntersectLine(From, To, &CollisionPos, &BeforeCollisionPos))
@@ -658,23 +685,23 @@ bool CGameControllerBuilder::HandleRopeToolFire(CCharacter *pChr, vec2 Direction
 	}
 
 	vec2 PosA;
-	vec2 PosB = Anchor.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && Anchor.m_pBlock ? Anchor.m_pBlock->LocalAnchorToWorld(Anchor.m_LocalPos) : Anchor.m_Pos;
+	vec2 PosB;
 	SBuilderRopeAnchor AnchorA = m_aPlayerRopeAnchor[ClientId];
-	bool ValidA = false;
-	if(AnchorA.m_Type == ERopeAnchorType::GROUND)
-	{
-		PosA = AnchorA.m_Pos;
-		ValidA = true;
-	}
-	else if(AnchorA.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && AnchorA.m_pBlock && !AnchorA.m_pBlock->IsMarkedForDestroy())
-	{
-		PosA = AnchorA.m_pBlock->LocalAnchorToWorld(AnchorA.m_LocalPos);
-		ValidA = true;
-	}
-	if(!ValidA || distance(PosA, PosB) < 16.0f)
+	const bool ValidA = CBuilderRope::GetAnchorWorldPos(AnchorA, &PosA);
+	const bool ValidB = CBuilderRope::GetAnchorWorldPos(Anchor, &PosB);
+	if(!ValidA || !ValidB || distance(PosA, PosB) < 16.0f)
 	{
 		m_aPlayerHasRopeAnchor[ClientId] = false;
 		GameServer()->SendChatTarget(ClientId, "绳索A端失效，已取消");
+		GameServer()->CreateSound(pChr->GetPos(), SOUND_SHOTGUN_FIRE, pChr->TeamMask());
+		SendImmediateBroadcast(ClientId);
+		return true;
+	}
+
+	if(WouldRopeStartEmbedded(AnchorA, Anchor))
+	{
+		m_aPlayerHasRopeAnchor[ClientId] = false;
+		GameServer()->SendChatTarget(ClientId, "绳索生成位置被地面/方块阻挡，已断开");
 		GameServer()->CreateSound(pChr->GetPos(), SOUND_SHOTGUN_FIRE, pChr->TeamMask());
 		SendImmediateBroadcast(ClientId);
 		return true;
@@ -688,6 +715,45 @@ bool CGameControllerBuilder::HandleRopeToolFire(CCharacter *pChr, vec2 Direction
 	GameServer()->SendChatTarget(ClientId, "绳索已连接");
 	SendImmediateBroadcast(ClientId);
 	return true;
+}
+
+bool CGameControllerBuilder::WouldRopeStartEmbedded(const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB)
+{
+	vec2 PosA;
+	vec2 PosB;
+	if(!CBuilderRope::GetAnchorWorldPos(AnchorA, &PosA) || !CBuilderRope::GetAnchorWorldPos(AnchorB, &PosB))
+		return true;
+
+	const vec2 Delta = PosB - PosA;
+	const float Len = length(Delta);
+	if(Len < 1.0f)
+		return true;
+
+	const int Samples = std::max(2, std::min(192, (int)(Len / 12.0f)));
+	const float EndpointMargin = std::min(0.45f, 12.0f / Len);
+	for(int i = 1; i < Samples; i++)
+	{
+		const float t = (float)i / (float)Samples;
+		if(t <= EndpointMargin || t >= 1.0f - EndpointMargin)
+			continue;
+
+		const vec2 Pos = PosA + Delta * t;
+		if(GameServer()->Collision()->CheckPoint(Pos))
+			return true;
+
+		const int Gx = (int)floor(Pos.x / 32.0f);
+		const int Gy = (int)floor(Pos.y / 32.0f);
+		CBuilderBlock *pBlock = GetBlockAtGrid(Gx, Gy);
+		if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
+			continue;
+		if(AnchorA.m_Type == ERopeAnchorType::BUILDER_BLOCK && AnchorA.m_pBuilderBlock == pBlock)
+			continue;
+		if(AnchorB.m_Type == ERopeAnchorType::BUILDER_BLOCK && AnchorB.m_pBuilderBlock == pBlock)
+			continue;
+		return true;
+	}
+
+	return false;
 }
 
 CBuilderBlock *CGameControllerBuilder::IntersectActivatableBlock(int ClientId, vec2 From, vec2 To)
