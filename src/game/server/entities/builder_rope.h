@@ -36,17 +36,13 @@ class CBuilderRope : public CEntity
 	SBuilderRopeAnchor m_AnchorB;
 	float m_RestLength;
 	int m_SnapIdBank;
-	std::vector<vec2> m_vPathPoints;
 	std::vector<int> m_avPointIds[2];
 
 	bool GetAnchorPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos) const;
 	bool IsVisibleTo(int SnappingClient);
 	void EnsurePointIds(int Count);
-	std::vector<vec2> BuildPath(vec2 PosA, vec2 PosB) const;
-	float GetPathLength(const std::vector<vec2> &vPath) const;
-	void UpdatePathPoints(vec2 PosA, vec2 PosB);
-	void ApplyElasticForces(const std::vector<vec2> &vPath);
-	std::vector<vec2> BuildVisualPoints(const std::vector<vec2> &vPath) const;
+	void ApplyElasticForces(vec2 PosA, vec2 PosB);
+	std::vector<vec2> BuildVisualPoints(vec2 PosA, vec2 PosB) const;
 
 public:
 	CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB);

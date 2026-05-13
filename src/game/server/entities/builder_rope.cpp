@@ -3,7 +3,6 @@
 #include "physical_block.h"
 
 #include <algorithm>
-#include <cmath>
 #include <game/generated/protocol.h>
 #include <game/server/gamecontext.h>
 #include <game/server/gamemodes/builder.h>
@@ -96,90 +95,17 @@ void CBuilderRope::EnsurePointIds(int Count)
 	}
 }
 
-std::vector<vec2> CBuilderRope::BuildPath(vec2 PosA, vec2 PosB) const
+void CBuilderRope::ApplyElasticForces(vec2 PosA, vec2 PosB)
 {
-	std::vector<vec2> vPath;
-	vPath.reserve(m_vPathPoints.size() + 2);
-	vPath.push_back(PosA);
-	for(vec2 Point : m_vPathPoints)
-		vPath.push_back(Point);
-	vPath.push_back(PosB);
-	return vPath;
-}
-
-float CBuilderRope::GetPathLength(const std::vector<vec2> &vPath) const
-{
-	float Len = 0.0f;
-	for(size_t i = 1; i < vPath.size(); i++)
-		Len += distance(vPath[i - 1], vPath[i]);
-	return Len;
-}
-
-void CBuilderRope::UpdatePathPoints(vec2 PosA, vec2 PosB)
-{
-	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
-	if(!pController)
+	vec2 Delta = PosB - PosA;
+	float Len = length(Delta);
+	if(Len < 0.01f)
 		return;
 
-	bool Changed = true;
-	for(int Pass = 0; Pass < 4 && Changed; Pass++)
-	{
-		Changed = false;
-		for(size_t i = 0; i < m_vPathPoints.size(); i++)
-		{
-			const vec2 Prev = i == 0 ? PosA : m_vPathPoints[i - 1];
-			const vec2 Next = i + 1 == m_vPathPoints.size() ? PosB : m_vPathPoints[i + 1];
-			if(pController->IsRopeSegmentStaticClear(m_OwnerId, Prev, Next, &m_AnchorA, &m_AnchorB))
-			{
-				m_vPathPoints.erase(m_vPathPoints.begin() + i);
-				Changed = true;
-				break;
-			}
-		}
-	}
-
-	for(int Additions = 0; Additions < 3; Additions++)
-	{
-		std::vector<vec2> vPath = BuildPath(PosA, PosB);
-		bool Added = false;
-		for(size_t i = 1; i < vPath.size(); i++)
-		{
-			vec2 Hit;
-			vec2 WrapPoint;
-			float Fraction = 0.0f;
-			if(!pController->FindRopeStaticCollision(m_OwnerId, vPath[i - 1], vPath[i], &m_AnchorA, &m_AnchorB, &Hit, &WrapPoint, &Fraction))
-				continue;
-			if(distance(Hit, WrapPoint) < 1.0f || m_vPathPoints.size() >= 12)
-			{
-				Reset();
-				return;
-			}
-
-			const size_t InsertIndex = i - 1;
-			if((InsertIndex > 0 && distance(m_vPathPoints[InsertIndex - 1], WrapPoint) < 4.0f) ||
-				(InsertIndex < m_vPathPoints.size() && distance(m_vPathPoints[InsertIndex], WrapPoint) < 4.0f))
-			{
-				Reset();
-				return;
-			}
-			m_vPathPoints.insert(m_vPathPoints.begin() + InsertIndex, WrapPoint);
-			Added = true;
-			break;
-		}
-		if(!Added)
-			break;
-	}
-}
-
-void CBuilderRope::ApplyElasticForces(const std::vector<vec2> &vPath)
-{
-	if(vPath.size() < 2)
-		return;
-
-	const float Len = GetPathLength(vPath);
 	const float Stretch = Len - m_RestLength;
 	if(Stretch <= 0.0f)
 		return;
+	const vec2 Dir = Delta / Len;
 	const float Pull = std::clamp(Stretch * 0.012f, 0.0f, 3.2f);
 	if(Stretch > maximum(320.0f, m_RestLength * 0.85f))
 	{
@@ -187,56 +113,34 @@ void CBuilderRope::ApplyElasticForces(const std::vector<vec2> &vPath)
 		return;
 	}
 
-	const vec2 DeltaA = vPath[1] - vPath[0];
-	const vec2 DeltaB = vPath[vPath.size() - 2] - vPath[vPath.size() - 1];
-	if(length(DeltaA) < 0.01f || length(DeltaB) < 0.01f)
-		return;
-	const vec2 DirA = normalize(DeltaA);
-	const vec2 DirB = normalize(DeltaB);
 	if(m_AnchorA.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && m_AnchorA.m_pBlock && !m_AnchorA.m_pBlock->IsMarkedForDestroy())
-		m_AnchorA.m_pBlock->ApplyRopeForce(m_AnchorA.m_LocalPos, DirA * Pull);
+		m_AnchorA.m_pBlock->ApplyRopeForce(m_AnchorA.m_LocalPos, Dir * Pull);
 	if(m_AnchorB.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && m_AnchorB.m_pBlock && !m_AnchorB.m_pBlock->IsMarkedForDestroy())
-		m_AnchorB.m_pBlock->ApplyRopeForce(m_AnchorB.m_LocalPos, DirB * Pull);
+		m_AnchorB.m_pBlock->ApplyRopeForce(m_AnchorB.m_LocalPos, -Dir * Pull);
 }
 
-std::vector<vec2> CBuilderRope::BuildVisualPoints(const std::vector<vec2> &vPath) const
+std::vector<vec2> CBuilderRope::BuildVisualPoints(vec2 PosA, vec2 PosB) const
 {
 	std::vector<vec2> vPoints;
-	const float Len = GetPathLength(vPath);
+	const float Len = distance(PosA, PosB);
 	if(Len < 1.0f)
 		return vPoints;
 
 	const float Stretch = maximum(0.0f, Len - m_RestLength);
 	const float Spacing = std::clamp(32.0f + Stretch * 0.12f, 32.0f, 56.0f);
-	const int MaxPoints = m_vPathPoints.empty() ? 48 : 72;
-	const float Slack = m_vPathPoints.empty() ? maximum(0.0f, m_RestLength - Len) : 0.0f;
+	const int PointCount = std::clamp((int)(Len / Spacing), 1, 48);
+	const vec2 Delta = PosB - PosA;
+	const float Slack = maximum(0.0f, m_RestLength - Len);
 	const float Sag = minimum(48.0f, Slack * 0.22f + 4.0f);
 
-	vPoints.reserve(std::min(MaxPoints + 1, 80));
-	float DistanceToNextPoint = 0.0f;
-	float TotalTravel = 0.0f;
-	for(size_t Segment = 1; Segment < vPath.size(); Segment++)
+	vPoints.reserve(PointCount + 1);
+	for(int i = 0; i <= PointCount; i++)
 	{
-		const vec2 From = vPath[Segment - 1];
-		const vec2 To = vPath[Segment];
-		const vec2 Delta = To - From;
-		const float SegmentLen = length(Delta);
-		if(SegmentLen < 0.01f)
-			continue;
-		const vec2 Dir = Delta / SegmentLen;
-		float d = DistanceToNextPoint;
-		for(; d <= SegmentLen && (int)vPoints.size() < MaxPoints; d += Spacing)
-		{
-			vec2 Pos = From + Dir * d;
-			if(Slack > 0.0f)
-			{
-				const float t = (TotalTravel + d) / Len;
-				Pos.y += sinf(t * pi) * Sag;
-			}
-			vPoints.push_back(Pos);
-		}
-		DistanceToNextPoint = d - SegmentLen;
-		TotalTravel += SegmentLen;
+		const float t = (float)i / (float)PointCount;
+		vec2 Pos = PosA + Delta * t;
+		if(Slack > 0.0f)
+			Pos.y += sinf(t * pi) * Sag;
+		vPoints.push_back(Pos);
 	}
 	return vPoints;
 }
@@ -251,11 +155,7 @@ void CBuilderRope::Tick()
 		return;
 	}
 	m_Pos = (PosA + PosB) * 0.5f;
-	UpdatePathPoints(PosA, PosB);
-	if(m_MarkedForDestroy)
-		return;
-	std::vector<vec2> vPath = BuildPath(PosA, PosB);
-	ApplyElasticForces(vPath);
+	ApplyElasticForces(PosA, PosB);
 }
 
 void CBuilderRope::Snap(int SnappingClient)
@@ -267,9 +167,10 @@ void CBuilderRope::Snap(int SnappingClient)
 	vec2 PosB;
 	if(!GetAnchorPos(m_AnchorA, &PosA) || !GetAnchorPos(m_AnchorB, &PosB))
 		return;
+	if(NetworkClippedLine(SnappingClient, PosA, PosB))
+		return;
 
-	std::vector<vec2> vPath = BuildPath(PosA, PosB);
-	std::vector<vec2> vPoints = BuildVisualPoints(vPath);
+	std::vector<vec2> vPoints = BuildVisualPoints(PosA, PosB);
 	EnsurePointIds((int)vPoints.size());
 	m_SnapIdBank ^= 1;
 	std::vector<int> &vPointIds = m_avPointIds[m_SnapIdBank];
