@@ -568,37 +568,11 @@ CBuilderBlock *CGameControllerBuilder::IntersectActivatableBlock(int ClientId, v
 
 bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks)
 {
-	static constexpr int MaxPhysicalGroupCells = 64;
-	static constexpr int MaxPhysicalGroups = 24;
 	if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || (pBlock->GetBlockType() != 0 && pBlock->GetBlockType() != 2))
 		return false;
 
 	const int BlockType = pBlock->GetBlockType();
 	std::set<CBuilderBlock *> Group = FindConnectedGroup(pBlock);
-	if((int)Group.size() > MaxPhysicalGroupCells)
-	{
-		char aBuf[128];
-		str_format(aBuf, sizeof(aBuf), "方块组过大，最多活化%d格", MaxPhysicalGroupCells);
-		GameServer()->SendChatTarget(ClientId, aBuf);
-		return false;
-	}
-
-	int PhysicalGroups = 0;
-	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
-		pEnt; pEnt = pEnt->TypeNext())
-	{
-		CPhysicalBlock *pPhysicalBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
-		if(pPhysicalBlock && !pPhysicalBlock->IsMarkedForDestroy())
-			PhysicalGroups++;
-	}
-	if(PhysicalGroups >= MaxPhysicalGroups)
-	{
-		char aBuf[128];
-		str_format(aBuf, sizeof(aBuf), "活化方块组过多，服务器最多同时承载%d组", MaxPhysicalGroups);
-		GameServer()->SendChatTarget(ClientId, aBuf);
-		return false;
-	}
-
 	for(CBuilderBlock *pGroupBlock : Group)
 	{
 		if(!pGroupBlock || pGroupBlock->GetBlockType() != BlockType || !IsBlockVisibleToSnap(ClientId, pGroupBlock->GetPos(), pGroupBlock->GetOwnerId()))
