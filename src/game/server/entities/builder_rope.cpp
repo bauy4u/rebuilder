@@ -13,7 +13,7 @@ CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRo
 	m_AnchorA(AnchorA),
 	m_AnchorB(AnchorB),
 	m_RestLength(32.0f),
-	m_SnapStartTick(Server()->Tick())
+	m_SnapIdBank(0)
 {
 	vec2 PosA;
 	vec2 PosB;
@@ -27,8 +27,11 @@ CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRo
 
 CBuilderRope::~CBuilderRope()
 {
-	for(int Id : m_vPointIds)
-		Server()->SnapFreeId(Id);
+	for(auto &vPointIds : m_avPointIds)
+	{
+		for(int Id : vPointIds)
+			Server()->SnapFreeId(Id);
+	}
 }
 
 bool CBuilderRope::GetAnchorPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos) const
@@ -66,12 +69,15 @@ bool CBuilderRope::IsVisibleTo(int SnappingClient)
 
 void CBuilderRope::EnsurePointIds(int Count)
 {
-	while((int)m_vPointIds.size() < Count)
-		m_vPointIds.push_back(Server()->SnapNewId());
-	while((int)m_vPointIds.size() > Count)
+	for(auto &vPointIds : m_avPointIds)
 	{
-		Server()->SnapFreeId(m_vPointIds.back());
-		m_vPointIds.pop_back();
+		while((int)vPointIds.size() < Count)
+			vPointIds.push_back(Server()->SnapNewId());
+		while((int)vPointIds.size() > Count)
+		{
+			Server()->SnapFreeId(vPointIds.back());
+			vPointIds.pop_back();
+		}
 	}
 }
 
@@ -152,16 +158,18 @@ void CBuilderRope::Snap(int SnappingClient)
 
 	std::vector<vec2> vPoints = BuildVisualPoints(PosA, PosB);
 	EnsurePointIds((int)vPoints.size());
+	m_SnapIdBank ^= 1;
+	std::vector<int> &vPointIds = m_avPointIds[m_SnapIdBank];
 	for(size_t i = 0; i < vPoints.size(); i++)
 	{
-		CNetObj_Projectile *pProj = Server()->SnapNewItem<CNetObj_Projectile>(m_vPointIds[i]);
+		CNetObj_Projectile *pProj = Server()->SnapNewItem<CNetObj_Projectile>(vPointIds[i]);
 		if(!pProj)
 			continue;
 		pProj->m_X = (int)vPoints[i].x;
 		pProj->m_Y = (int)vPoints[i].y;
 		pProj->m_VelX = 0;
 		pProj->m_VelY = 0;
-		pProj->m_StartTick = m_SnapStartTick;
+		pProj->m_StartTick = Server()->Tick();
 		pProj->m_Type = WEAPON_HAMMER;
 	}
 }
