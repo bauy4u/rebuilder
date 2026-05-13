@@ -780,7 +780,6 @@ bool CGameControllerBuilder::FindRopeStaticCollision(int ClientId, vec2 From, ve
 	vec2 BestHit = vec2(0.0f, 0.0f);
 	vec2 BestCenter = vec2(0.0f, 0.0f);
 	vec2 BestHalfSize = vec2(16.0f, 16.0f);
-	bool BestIsBuilderBlock = false;
 
 	vec2 CollisionPos;
 	vec2 BeforeCollisionPos;
@@ -795,7 +794,6 @@ bool CGameControllerBuilder::FindRopeStaticCollision(int ClientId, vec2 From, ve
 			BestHit = CollisionPos;
 			BestCenter = vec2(TileX * 32.0f + 16.0f, TileY * 32.0f + 16.0f);
 			BestHalfSize = vec2(16.0f, 16.0f);
-			BestIsBuilderBlock = false;
 			Found = true;
 		}
 	}
@@ -820,7 +818,6 @@ bool CGameControllerBuilder::FindRopeStaticCollision(int ClientId, vec2 From, ve
 		BestHit = From + (To - From) * Fraction;
 		BestCenter = pBlock->GetPos();
 		BestHalfSize = vec2(16.0f, 16.0f);
-		BestIsBuilderBlock = true;
 		Found = true;
 	}
 
@@ -860,38 +857,6 @@ bool CGameControllerBuilder::FindRopeStaticCollision(int ClientId, vec2 From, ve
 			BestWrap = Candidate;
 		}
 	}
-
-	if(!FoundWrap && BestIsBuilderBlock)
-	{
-		const vec2 Dir = normalize(To - From);
-		const float LeftScore = maximum(0.0f, -Dir.x);
-		const float RightScore = maximum(0.0f, Dir.x);
-		const float TopScore = maximum(0.0f, -Dir.y) + 0.35f;
-		const float BottomScore = maximum(0.0f, Dir.y);
-		struct SWrapCandidate
-		{
-			vec2 m_Pos;
-			float m_Score;
-		};
-		SWrapCandidate aFallbacks[4] = {
-			{BestCenter + vec2(-BestHalfSize.x - Padding, -BestHalfSize.y - Padding), LeftScore + TopScore},
-			{BestCenter + vec2(BestHalfSize.x + Padding, -BestHalfSize.y - Padding), RightScore + TopScore},
-			{BestCenter + vec2(BestHalfSize.x + Padding, BestHalfSize.y + Padding), RightScore + BottomScore},
-			{BestCenter + vec2(-BestHalfSize.x - Padding, BestHalfSize.y + Padding), LeftScore + BottomScore},
-		};
-		for(const SWrapCandidate &Candidate : aFallbacks)
-		{
-			if(!FoundWrap || Candidate.m_Score > BestScore)
-			{
-				FoundWrap = true;
-				BestScore = Candidate.m_Score;
-				BestWrap = Candidate.m_Pos;
-			}
-		}
-	}
-
-	if(!FoundWrap)
-		return false;
 
 	if(pOutHit)
 		*pOutHit = BestHit;

@@ -149,19 +149,17 @@ void CBuilderRope::UpdatePathPoints(vec2 PosA, vec2 PosB)
 			float Fraction = 0.0f;
 			if(!pController->FindRopeStaticCollision(m_OwnerId, vPath[i - 1], vPath[i], &m_AnchorA, &m_AnchorB, &Hit, &WrapPoint, &Fraction))
 				continue;
-			if(m_vPathPoints.size() >= 12)
+			if(distance(Hit, WrapPoint) < 1.0f || m_vPathPoints.size() >= 12)
 			{
 				Reset();
 				return;
 			}
-			if(distance(Hit, WrapPoint) < 1.0f)
-				continue;
 
 			const size_t InsertIndex = i - 1;
 			if((InsertIndex > 0 && distance(m_vPathPoints[InsertIndex - 1], WrapPoint) < 4.0f) ||
 				(InsertIndex < m_vPathPoints.size() && distance(m_vPathPoints[InsertIndex], WrapPoint) < 4.0f))
 			{
-				Added = true;
+				Reset();
 				return;
 			}
 			m_vPathPoints.insert(m_vPathPoints.begin() + InsertIndex, WrapPoint);
@@ -183,8 +181,7 @@ void CBuilderRope::ApplyElasticForces(const std::vector<vec2> &vPath)
 	if(Stretch <= 0.0f)
 		return;
 	const float Pull = std::clamp(Stretch * 0.012f, 0.0f, 3.2f);
-	const float BreakStretch = m_vPathPoints.empty() ? maximum(320.0f, m_RestLength * 0.85f) : maximum(640.0f, m_RestLength * 1.75f);
-	if(Stretch > BreakStretch)
+	if(Stretch > maximum(320.0f, m_RestLength * 0.85f))
 	{
 		m_MarkedForDestroy = true;
 		return;
