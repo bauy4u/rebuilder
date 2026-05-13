@@ -185,7 +185,9 @@ public:
 	bool GetRopeAimTarget(int ClientId, SBuilderRopeAnchor *pAnchor, char *pLabel, int LabelSize);
 	bool GetRopeAimTargetFromCharacter(class CCharacter *pChr, SBuilderRopeAnchor *pAnchor, char *pLabel, int LabelSize);
 	bool HandleRopeToolFire(class CCharacter *pChr, vec2 Direction, vec2 ProjStartPos);
-	bool WouldRopeStartEmbedded(const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB);
+	bool WouldRopeStartEmbedded(int ClientId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB);
+	bool IsRopeSegmentStaticClear(int ClientId, vec2 From, vec2 To, const SBuilderRopeAnchor *pIgnoreA, const SBuilderRopeAnchor *pIgnoreB);
+	bool FindRopeStaticCollision(int ClientId, vec2 From, vec2 To, const SBuilderRopeAnchor *pIgnoreA, const SBuilderRopeAnchor *pIgnoreB, vec2 *pOutHit, vec2 *pOutWrapPoint, float *pOutFraction);
     // 新增：门实体管理方法
     void CreateDoorForBlock(CBuilderBlock* pBlock);
     void RemoveDoorForBlock(CBuilderBlock* pBlock);

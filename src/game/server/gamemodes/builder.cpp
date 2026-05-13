@@ -24,6 +24,11 @@
   
 #define GAME_TYPE_NAME "Builder"  
 #define TEST_TYPE_NAME "TestBuilder"  
+
+static bool RopeAnchorMatchesBuilderBlock(const SBuilderRopeAnchor *pAnchor, const CBuilderBlock *pBlock)
+{
+	return pAnchor && pAnchor->m_Type == ERopeAnchorType::BUILDER_BLOCK && pAnchor->m_pBuilderBlock == pBlock;
+}
   
 static void ConRemain(IConsole::IResult *pResult, void *pUserData)
 {
@@ -698,7 +703,7 @@ bool CGameControllerBuilder::HandleRopeToolFire(CCharacter *pChr, vec2 Direction
 		return true;
 	}
 
-	if(WouldRopeStartEmbedded(AnchorA, Anchor))
+	if(WouldRopeStartEmbedded(ClientId, AnchorA, Anchor))
 	{
 		m_aPlayerHasRopeAnchor[ClientId] = false;
 		GameServer()->SendChatTarget(ClientId, "绳索生成位置被地面/方块阻挡，已断开");
@@ -717,43 +722,149 @@ bool CGameControllerBuilder::HandleRopeToolFire(CCharacter *pChr, vec2 Direction
 	return true;
 }
 
-bool CGameControllerBuilder::WouldRopeStartEmbedded(const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB)
+bool CGameControllerBuilder::WouldRopeStartEmbedded(int ClientId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB)
 {
 	vec2 PosA;
 	vec2 PosB;
 	if(!CBuilderRope::GetAnchorWorldPos(AnchorA, &PosA) || !CBuilderRope::GetAnchorWorldPos(AnchorB, &PosB))
 		return true;
 
-	const vec2 Delta = PosB - PosA;
+	return !IsRopeSegmentStaticClear(ClientId, PosA, PosB, &AnchorA, &AnchorB);
+}
+
+bool CGameControllerBuilder::IsRopeSegmentStaticClear(int ClientId, vec2 From, vec2 To, const SBuilderRopeAnchor *pIgnoreA, const SBuilderRopeAnchor *pIgnoreB)
+{
+	const vec2 Delta = To - From;
 	const float Len = length(Delta);
 	if(Len < 1.0f)
 		return true;
 
-	const int Samples = std::max(2, std::min(192, (int)(Len / 12.0f)));
-	const float EndpointMargin = std::min(0.45f, 12.0f / Len);
+	const int Samples = std::max(2, std::min(256, (int)(Len / 8.0f)));
+	const float EndpointMargin = std::min(0.45f, 10.0f / Len);
 	for(int i = 1; i < Samples; i++)
 	{
 		const float t = (float)i / (float)Samples;
 		if(t <= EndpointMargin || t >= 1.0f - EndpointMargin)
 			continue;
 
-		const vec2 Pos = PosA + Delta * t;
+		const vec2 Pos = From + Delta * t;
 		if(GameServer()->Collision()->CheckPoint(Pos))
-			return true;
+			return false;
 
 		const int Gx = (int)floor(Pos.x / 32.0f);
 		const int Gy = (int)floor(Pos.y / 32.0f);
 		CBuilderBlock *pBlock = GetBlockAtGrid(Gx, Gy);
 		if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
 			continue;
-		if(AnchorA.m_Type == ERopeAnchorType::BUILDER_BLOCK && AnchorA.m_pBuilderBlock == pBlock)
+		if(ClientId >= 0 && ClientId < MAX_CLIENTS && !IsBlockVisibleTo(pBlock->GetOwnerId(), ClientId))
 			continue;
-		if(AnchorB.m_Type == ERopeAnchorType::BUILDER_BLOCK && AnchorB.m_pBuilderBlock == pBlock)
+		if(RopeAnchorMatchesBuilderBlock(pIgnoreA, pBlock))
 			continue;
-		return true;
+		if(RopeAnchorMatchesBuilderBlock(pIgnoreB, pBlock))
+			continue;
+		return false;
 	}
 
-	return false;
+	return true;
+}
+
+bool CGameControllerBuilder::FindRopeStaticCollision(int ClientId, vec2 From, vec2 To, const SBuilderRopeAnchor *pIgnoreA, const SBuilderRopeAnchor *pIgnoreB, vec2 *pOutHit, vec2 *pOutWrapPoint, float *pOutFraction)
+{
+	const float Len = distance(From, To);
+	if(Len < 1.0f)
+		return false;
+
+	const float EndpointMargin = std::min(0.35f, 10.0f / Len);
+	bool Found = false;
+	float BestFraction = 2.0f;
+	vec2 BestHit = vec2(0.0f, 0.0f);
+	vec2 BestCenter = vec2(0.0f, 0.0f);
+	vec2 BestHalfSize = vec2(16.0f, 16.0f);
+
+	vec2 CollisionPos;
+	vec2 BeforeCollisionPos;
+	if(GameServer()->Collision()->IntersectLine(From, To, &CollisionPos, &BeforeCollisionPos))
+	{
+		const float Fraction = distance(From, CollisionPos) / Len;
+		if(Fraction > EndpointMargin && Fraction < 1.0f - EndpointMargin)
+		{
+			const int TileX = std::max(0, std::min(GameServer()->Collision()->GetWidth() - 1, (int)floor(CollisionPos.x / 32.0f)));
+			const int TileY = std::max(0, std::min(GameServer()->Collision()->GetHeight() - 1, (int)floor(CollisionPos.y / 32.0f)));
+			BestFraction = Fraction;
+			BestHit = CollisionPos;
+			BestCenter = vec2(TileX * 32.0f + 16.0f, TileY * 32.0f + 16.0f);
+			BestHalfSize = vec2(16.0f, 16.0f);
+			Found = true;
+		}
+	}
+
+	for(auto &Pair : m_BlockGrid)
+	{
+		CBuilderBlock *pBlock = Pair.second;
+		if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
+			continue;
+		if(ClientId >= 0 && ClientId < MAX_CLIENTS && !IsBlockVisibleTo(pBlock->GetOwnerId(), ClientId))
+			continue;
+		if(RopeAnchorMatchesBuilderBlock(pIgnoreA, pBlock) || RopeAnchorMatchesBuilderBlock(pIgnoreB, pBlock))
+			continue;
+
+		float Fraction = 0.0f;
+		if(!IntersectSegmentBox(From, To, pBlock->GetPos(), vec2(32.0f, 32.0f), &Fraction))
+			continue;
+		if(Fraction <= EndpointMargin || Fraction >= 1.0f - EndpointMargin || Fraction >= BestFraction)
+			continue;
+
+		BestFraction = Fraction;
+		BestHit = From + (To - From) * Fraction;
+		BestCenter = pBlock->GetPos();
+		BestHalfSize = vec2(16.0f, 16.0f);
+		Found = true;
+	}
+
+	if(!Found)
+		return false;
+
+	const float Padding = 10.0f;
+	vec2 aCandidates[4] = {
+		BestCenter + vec2(-BestHalfSize.x - Padding, -BestHalfSize.y - Padding),
+		BestCenter + vec2(BestHalfSize.x + Padding, -BestHalfSize.y - Padding),
+		BestCenter + vec2(BestHalfSize.x + Padding, BestHalfSize.y + Padding),
+		BestCenter + vec2(-BestHalfSize.x - Padding, BestHalfSize.y + Padding),
+	};
+
+	bool FoundWrap = false;
+	float BestScore = 0.0f;
+	vec2 BestWrap = BestHit;
+	for(vec2 Candidate : aCandidates)
+	{
+		if(GameServer()->Collision()->CheckPoint(Candidate))
+			continue;
+		const int Gx = (int)floor(Candidate.x / 32.0f);
+		const int Gy = (int)floor(Candidate.y / 32.0f);
+		CBuilderBlock *pCandidateBlock = GetBlockAtGrid(Gx, Gy);
+		if(pCandidateBlock && pCandidateBlock->IsPlaced() && !pCandidateBlock->IsMarkedForDestroy() && pCandidateBlock->HasCollision() &&
+			(ClientId < 0 || ClientId >= MAX_CLIENTS || IsBlockVisibleTo(pCandidateBlock->GetOwnerId(), ClientId)) &&
+			!RopeAnchorMatchesBuilderBlock(pIgnoreA, pCandidateBlock) && !RopeAnchorMatchesBuilderBlock(pIgnoreB, pCandidateBlock))
+			continue;
+		if(!IsRopeSegmentStaticClear(ClientId, From, Candidate, pIgnoreA, pIgnoreB))
+			continue;
+
+		const float Score = distance(From, Candidate) + distance(Candidate, To);
+		if(!FoundWrap || Score < BestScore)
+		{
+			FoundWrap = true;
+			BestScore = Score;
+			BestWrap = Candidate;
+		}
+	}
+
+	if(pOutHit)
+		*pOutHit = BestHit;
+	if(pOutWrapPoint)
+		*pOutWrapPoint = BestWrap;
+	if(pOutFraction)
+		*pOutFraction = BestFraction;
+	return true;
 }
 
 CBuilderBlock *CGameControllerBuilder::IntersectActivatableBlock(int ClientId, vec2 From, vec2 To)
