@@ -12,8 +12,7 @@ CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRo
 	m_OwnerId(OwnerId),
 	m_AnchorA(AnchorA),
 	m_AnchorB(AnchorB),
-	m_RestLength(32.0f),
-	m_SnapIdBank(0)
+	m_RestLength(32.0f)
 {
 	vec2 PosA;
 	vec2 PosB;
@@ -27,11 +26,8 @@ CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRo
 
 CBuilderRope::~CBuilderRope()
 {
-	for(auto &vPointIds : m_avPointIds)
-	{
-		for(int Id : vPointIds)
-			Server()->SnapFreeId(Id);
-	}
+	for(int Id : m_vPointIds)
+		Server()->SnapFreeId(Id);
 }
 
 bool CBuilderRope::GetAnchorPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos) const
@@ -83,15 +79,12 @@ bool CBuilderRope::IsVisibleTo(int SnappingClient)
 
 void CBuilderRope::EnsurePointIds(int Count)
 {
-	for(auto &vPointIds : m_avPointIds)
+	while((int)m_vPointIds.size() < Count)
+		m_vPointIds.push_back(Server()->SnapNewId());
+	while((int)m_vPointIds.size() > Count)
 	{
-		while((int)vPointIds.size() < Count)
-			vPointIds.push_back(Server()->SnapNewId());
-		while((int)vPointIds.size() > Count)
-		{
-			Server()->SnapFreeId(vPointIds.back());
-			vPointIds.pop_back();
-		}
+		Server()->SnapFreeId(m_vPointIds.back());
+		m_vPointIds.pop_back();
 	}
 }
 
@@ -172,18 +165,29 @@ void CBuilderRope::Snap(int SnappingClient)
 
 	std::vector<vec2> vPoints = BuildVisualPoints(PosA, PosB);
 	EnsurePointIds((int)vPoints.size());
-	m_SnapIdBank ^= 1;
-	std::vector<int> &vPointIds = m_avPointIds[m_SnapIdBank];
+	static const int s_aLaserTypes[] = {
+		LASERTYPE_RIFLE,
+		LASERTYPE_SHOTGUN,
+		LASERTYPE_DOOR,
+		LASERTYPE_FREEZE,
+		LASERTYPE_DRAGGER,
+		LASERTYPE_GUN,
+		LASERTYPE_PLASMA,
+	};
+	const int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
 	for(size_t i = 0; i < vPoints.size(); i++)
 	{
-		CNetObj_Projectile *pProj = Server()->SnapNewItem<CNetObj_Projectile>(vPointIds[i]);
-		if(!pProj)
-			continue;
-		pProj->m_X = (int)vPoints[i].x;
-		pProj->m_Y = (int)vPoints[i].y;
-		pProj->m_VelX = 0;
-		pProj->m_VelY = 0;
-		pProj->m_StartTick = Server()->Tick();
-		pProj->m_Type = WEAPON_SHOTGUN;
+		const int LaserType = s_aLaserTypes[i % std::size(s_aLaserTypes)];
+		const vec2 From = vPoints[i] + vec2(1.0f, 0.0f);
+		GameServer()->SnapLaserObject(
+			CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
+			m_vPointIds[i],
+			vPoints[i],
+			From,
+			Server()->Tick(),
+			-1,
+			LaserType,
+			0,
+			0);
 	}
 }

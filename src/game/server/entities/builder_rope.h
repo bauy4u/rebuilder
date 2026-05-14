@@ -35,8 +35,7 @@ class CBuilderRope : public CEntity
 	SBuilderRopeAnchor m_AnchorA;
 	SBuilderRopeAnchor m_AnchorB;
 	float m_RestLength;
-	int m_SnapIdBank;
-	std::vector<int> m_avPointIds[2];
+	std::vector<int> m_vPointIds;
 
 	bool GetAnchorPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos) const;
 	bool IsVisibleTo(int SnappingClient);
