@@ -28,6 +28,7 @@ enum ESelectionStage
 	SELECTSTAGE_SPEED = 3,
 	SELECTSTAGE_ROPE_STYLE = 4,
 	SELECTSTAGE_WINCH_LENGTH = 5,
+	SELECTSTAGE_PHYSICAL_TOOL = 6,
 };
 
 enum ERopeStyle
@@ -171,6 +172,8 @@ public:
 	int GetHoveredRopeStyle(int ClientId);
 	int GetRopeLaserType(int ClientId) const;
 	const char *GetRopeStyleName(int Style) const;
+	void EnterPhysicalToolSelectionMode(int ClientId);
+	const char *GetPhysicalToolName(int ClientId) const;
 
     void SendImmediateBroadcast(int ClientId);
 

@@ -17,6 +17,7 @@ class CBuilderWinch : public CEntity
 	std::vector<int> m_LaserIds;
 
 	void EnsureLaserIds(int Count);
+	vec2 FindMountDirection();
 
 public:
 	CBuilderWinch(CGameWorld *pGameWorld, vec2 Pos, int OwnerId);

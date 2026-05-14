@@ -4,6 +4,7 @@
 #include "physical_block.h"
 
 #include <algorithm>
+#include <cmath>
 #include <game/generated/protocol.h>
 #include <game/server/gamecontext.h>
 #include <game/server/gamemodes/builder.h>
@@ -35,6 +36,31 @@ void CBuilderWinch::EnsureLaserIds(int Count)
 		Server()->SnapFreeId(m_LaserIds.back());
 		m_LaserIds.pop_back();
 	}
+}
+
+vec2 CBuilderWinch::FindMountDirection()
+{
+	const vec2 Pos = GetAttachPos();
+	const int Gx = (int)floor(Pos.x / 32.0f);
+	const int Gy = (int)floor(Pos.y / 32.0f);
+	const vec2 aDirs[] = {
+		vec2(0.0f, 1.0f),
+		vec2(1.0f, 0.0f),
+		vec2(0.0f, -1.0f),
+		vec2(-1.0f, 0.0f),
+	};
+	const int aDx[] = {0, 1, 0, -1};
+	const int aDy[] = {1, 0, -1, 0};
+
+	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
+	for(int i = 0; i < 4; i++)
+	{
+		if(pController && pController->GetBlockAtGrid(Gx + aDx[i], Gy + aDy[i]))
+			return aDirs[i];
+		if(GameServer()->Collision()->TestBox(Pos + aDirs[i] * 32.0f, vec2(28.0f, 28.0f)))
+			return aDirs[i];
+	}
+	return vec2(0.0f, 1.0f);
 }
 
 vec2 CBuilderWinch::GetAttachPos() const
@@ -115,18 +141,12 @@ void CBuilderWinch::Snap(int SnappingClient)
 	if(pController && !pController->IsBlockVisibleTo(m_OwnerId, SnappingClient))
 		return;
 
-	EnsureLaserIds(8);
+	EnsureLaserIds(2);
 	const vec2 Pos = GetAttachPos();
 	const int Ver = GameServer()->GetClientVersion(SnappingClient);
 	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
 	const int Color = HasUsableRope() ? 0x66CCFF : 0xD0D0D0;
-	const float R = 18.0f;
-	for(int i = 0; i < 6; i++)
-	{
-		const vec2 A = Pos + direction(i * 2.0f * pi / 6.0f) * R;
-		const vec2 B = Pos + direction(((i + 1) % 6) * 2.0f * pi / 6.0f) * R;
-		GameServer()->SnapLaserObject(Ctx, m_LaserIds[i], A, B, Server()->Tick(), -1, LASERTYPE_DOOR, 0, Color);
-	}
-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[6], Pos + vec2(-10.0f, 0.0f), Pos + vec2(10.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[7], Pos + vec2(0.0f, -10.0f), Pos + vec2(0.0f, 10.0f), Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+	const vec2 MountDir = FindMountDirection();
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], Pos, Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[1], Pos, Pos + MountDir * 16.0f, Server()->Tick(), -1, LASERTYPE_DOOR, 0, Color);
 }

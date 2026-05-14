@@ -367,6 +367,16 @@ void CGameControllerBuilder::Tick()
 				}
 			}
 		}
+		else if(Stage == SELECTSTAGE_PHYSICAL_TOOL)
+		{
+			if((pChr->GetCore().m_Input.m_Fire & 1) &&
+				Server()->Tick() - m_aPlayerSelectionExitTick[i] > Server()->TickSpeed() / 4)
+			{
+				m_aPlayerSelectionStage[i] = SELECTSTAGE_NONE;
+				m_aPlayerSuppressPlacementUntilFireRelease[i] = true;
+				SendImmediateBroadcast(i);
+			}
+		}
         }
         else if(m_aPlayerSuppressPlacementUntilFireRelease[i] && !(pChr->GetCore().m_Input.m_Fire & 1))
         {
@@ -632,6 +642,43 @@ bool CGameControllerBuilder::GetRopeAimTargetFromCharacter(CCharacter *pChr, SBu
 	SBuilderRopeAnchor BestAnchor;
 	char aBestLabel[32] = "";
 
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
+		if(!pWinch || pWinch->IsMarkedForDestroy() || !pWinch->CanBindRope())
+			continue;
+		if(!IsBlockVisibleTo(pWinch->GetOwnerId(), ClientId))
+			continue;
+		vec2 Hit;
+		if(!pWinch->IntersectSegment(From, To, &Hit))
+			continue;
+		vec2 CollisionPos;
+		vec2 BeforeCollisionPos;
+		if(GameServer()->Collision()->IntersectLine(From, Hit, &CollisionPos, &BeforeCollisionPos) &&
+			distance(From, CollisionPos) + 4.0f < distance(From, Hit))
+			continue;
+		const float Dist = distance(From, Hit);
+		if(Dist >= BestDist)
+			continue;
+		BestDist = Dist;
+		BestAnchor = SBuilderRopeAnchor();
+		BestAnchor.m_Type = ERopeAnchorType::WINCH;
+		BestAnchor.m_Pos = Hit;
+		BestAnchor.m_pWinch = pWinch;
+		BestAnchor.m_BlockOwner = pWinch->GetOwnerId();
+		str_copy(aBestLabel, "铰轮");
+		Found = true;
+	}
+	if(Found)
+	{
+		if(pAnchor)
+			*pAnchor = BestAnchor;
+		if(pLabel && LabelSize > 0)
+			str_copy(pLabel, aBestLabel, LabelSize);
+		return true;
+	}
+
 	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
 		pEnt; pEnt = pEnt->TypeNext())
 	{
@@ -655,30 +702,6 @@ bool CGameControllerBuilder::GetRopeAimTargetFromCharacter(CCharacter *pChr, SBu
 		BestAnchor.m_BlockOwner = pBlock->GetOwnerId();
 		BestAnchor.m_BlockType = pBlock->GetBlockType();
 		str_copy(aBestLabel, pBlock->GetBlockType() == 2 ? "phyHOOK" : "phyNOHOOK");
-		Found = true;
-	}
-
-	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
-		pEnt; pEnt = pEnt->TypeNext())
-	{
-		CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
-		if(!pWinch || pWinch->IsMarkedForDestroy() || !pWinch->CanBindRope())
-			continue;
-		if(!IsBlockVisibleTo(pWinch->GetOwnerId(), ClientId))
-			continue;
-		vec2 Hit;
-		if(!pWinch->IntersectSegment(From, To, &Hit))
-			continue;
-		const float Dist = distance(From, Hit);
-		if(Dist >= BestDist)
-			continue;
-		BestDist = Dist;
-		BestAnchor = SBuilderRopeAnchor();
-		BestAnchor.m_Type = ERopeAnchorType::WINCH;
-		BestAnchor.m_Pos = Hit;
-		BestAnchor.m_pWinch = pWinch;
-		BestAnchor.m_BlockOwner = pWinch->GetOwnerId();
-		str_copy(aBestLabel, "铰轮");
 		Found = true;
 	}
 
@@ -868,7 +891,7 @@ bool CGameControllerBuilder::HandlePhysicalToolFire(CCharacter *pChr, vec2 Direc
 	vec2 BeforeCollisionPos;
 	if(GameServer()->Collision()->IntersectLine(ProjStartPos, To, &CollisionPos, &BeforeCollisionPos))
 		To = BeforeCollisionPos;
-	const vec2 GridPos = vec2(round_to_int(To.x / 32.0f) * 32.0f + 16.0f, round_to_int(To.y / 32.0f) * 32.0f + 16.0f);
+	const vec2 GridPos = vec2(floor(To.x / 32.0f) * 32.0f + 16.0f, floor(To.y / 32.0f) * 32.0f + 16.0f);
 
 	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
 		pEnt; pEnt = pEnt->TypeNext())
@@ -1701,8 +1724,7 @@ void CGameControllerBuilder::HandleF3Input(int ClientId)
     }
     if(pChr && pChr->GetActiveWeapon() == WEAPON_GRENADE)
     {
-        GameServer()->SendChatTarget(ClientId, "当前物理工具为铰轮");
-        SendImmediateBroadcast(ClientId);
+        EnterPhysicalToolSelectionMode(ClientId);
         return;
     }
 
@@ -1779,6 +1801,26 @@ void CGameControllerBuilder::ExitSelectionMode(int ClientId)
     HandlePlayerBroadcast(ClientId);  
       
     dbg_msg("builder", "Player %d exited selection mode", ClientId);  
+}
+
+void CGameControllerBuilder::EnterPhysicalToolSelectionMode(int ClientId)
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return;
+	CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
+	if(!pPlayer || !pPlayer->GetCharacter())
+		return;
+	m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_PHYSICAL_TOOL;
+	m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
+	m_aPlayerLockedPosition[ClientId] = pPlayer->GetCharacter()->GetPos();
+	m_aPlayerSelectionExitTick[ClientId] = Server()->Tick();
+	SendImmediateBroadcast(ClientId);
+}
+
+const char *CGameControllerBuilder::GetPhysicalToolName(int ClientId) const
+{
+	(void)ClientId;
+	return "铰轮";
 }
 
 void CGameControllerBuilder::CreateBlockSelectionPreview(int ClientId)    
@@ -1966,6 +2008,12 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
             str_format(aBuf, sizeof(aBuf), "操作绳长:短[%s]长  左键确认", aBar);
             GameServer()->SendBroadcast(aBuf, ClientId);
         }
+        else if(iStage == SELECTSTAGE_PHYSICAL_TOOL)
+        {
+            char aBuf[96];
+            str_format(aBuf, sizeof(aBuf), "物理工具:%s  左键确认", GetPhysicalToolName(ClientId));
+            GameServer()->SendBroadcast(aBuf, ClientId);
+        }
         else if(iStage == SELECTSTAGE_ROPE_STYLE)
         {
             if(IsPlayerHoveringRopeStyleSelector(ClientId))
@@ -2021,7 +2069,11 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
             if(pWinch)
                 GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n按下[fire]操作铰轮", ClientId);
             else
-                GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n物理套件:当前物理工具为铰轮 F3切换", ClientId);
+            {
+                char aBuf[128];
+                str_format(aBuf, sizeof(aBuf), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n物理套件:当前物理工具为%s F3切换", GetPhysicalToolName(ClientId));
+                GameServer()->SendBroadcast(aBuf, ClientId);
+            }
         }
         else if(IsInDemolishMode(ClientId))  
         {  
