@@ -149,8 +149,7 @@ std::vector<vec2> CBuilderRope::BuildVisualPoints(vec2 PosA, vec2 PosB) const
 	if(Len < 1.0f)
 		return vPoints;
 
-	const float Stretch = maximum(0.0f, Len - m_RestLength);
-	const float Spacing = std::clamp(32.0f + floorf(Stretch / 32.0f) * 4.0f, 32.0f, 56.0f);
+	const float Spacing = 32.0f;
 	const int MaxPoints = 48;
 	const vec2 Delta = PosB - PosA;
 	const vec2 Dir = Delta / Len;
