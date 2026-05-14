@@ -519,6 +519,8 @@ bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Dir
 		return false;
 	if(Weapon == WEAPON_SHOTGUN)
 		return HandleRopeToolFire(pChr, Direction, ProjStartPos);
+	if(Weapon == WEAPON_HAMMER && HandleRopeHammerFire(pChr, Direction, ProjStartPos))
+		return true;
 	if(Weapon != WEAPON_LASER)
 		return false;
 
@@ -720,6 +722,51 @@ bool CGameControllerBuilder::HandleRopeToolFire(CCharacter *pChr, vec2 Direction
 	GameServer()->CreateSound(pChr->GetPos(), SOUND_SHOTGUN_FIRE, pChr->TeamMask());
 	GameServer()->SendChatTarget(ClientId, "绳索已连接");
 	SendImmediateBroadcast(ClientId);
+	return true;
+}
+
+bool CGameControllerBuilder::HandleRopeHammerFire(CCharacter *pChr, vec2 Direction, vec2 ProjStartPos)
+{
+	if(!pChr || !pChr->GetPlayer())
+		return false;
+
+	const int ClientId = pChr->GetPlayer()->GetCid();
+	if(m_aPlayerSelectionStage[ClientId] != SELECTSTAGE_NONE)
+		return false;
+
+	const vec2 From = ProjStartPos;
+	const vec2 To = ProjStartPos + Direction * 160.0f;
+	CBuilderRope *pBestRope = nullptr;
+	vec2 BestHit = vec2(0.0f, 0.0f);
+	float BestDist = 1000000.0f;
+
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PROJECTILE);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CBuilderRope *pRope = dynamic_cast<CBuilderRope *>(pEnt);
+		if(!pRope || pRope->IsMarkedForDestroy())
+			continue;
+		if(pRope->GetOwnerId() >= 0 && !IsBlockVisibleTo(pRope->GetOwnerId(), ClientId))
+			continue;
+
+		vec2 Hit;
+		if(!pRope->IntersectSegment(From, To, &Hit))
+			continue;
+		const float Dist = distance(From, Hit);
+		if(Dist >= BestDist)
+			continue;
+		BestDist = Dist;
+		BestHit = Hit;
+		pBestRope = pRope;
+	}
+
+	if(!pBestRope)
+		return false;
+
+	pBestRope->Reset();
+	GameServer()->CreateHammerHit(BestHit, pChr->TeamMask());
+	GameServer()->CreateSound(pChr->GetPos(), SOUND_HAMMER_FIRE, pChr->TeamMask());
+	GameServer()->SendChatTarget(ClientId, "已拆除绳索");
 	return true;
 }
 

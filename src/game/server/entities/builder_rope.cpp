@@ -7,6 +7,36 @@
 #include <game/server/gamecontext.h>
 #include <game/server/gamemodes/builder.h>
 
+static float DistancePointSegment(vec2 Point, vec2 From, vec2 To, vec2 *pClosest = nullptr)
+{
+	const vec2 Delta = To - From;
+	const float LenSq = length_squared(Delta);
+	float t = 0.0f;
+	if(LenSq > 0.0001f)
+		t = std::clamp(dot(Point - From, Delta) / LenSq, 0.0f, 1.0f);
+	const vec2 Closest = From + Delta * t;
+	if(pClosest)
+		*pClosest = Closest;
+	return distance(Point, Closest);
+}
+
+static float Cross(vec2 A, vec2 B)
+{
+	return A.x * B.y - A.y * B.x;
+}
+
+static bool SegmentsIntersect(vec2 A, vec2 B, vec2 C, vec2 D)
+{
+	const vec2 AB = B - A;
+	const vec2 CD = D - C;
+	const float Den = Cross(AB, CD);
+	if(absolute(Den) < 0.0001f)
+		return false;
+	const float t = Cross(C - A, CD) / Den;
+	const float u = Cross(C - A, AB) / Den;
+	return t >= 0.0f && t <= 1.0f && u >= 0.0f && u <= 1.0f;
+}
+
 CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB) :
 	CEntity(pGameWorld, CGameWorld::ENTTYPE_PROJECTILE, vec2(0.0f, 0.0f), 0),
 	m_OwnerId(OwnerId),
@@ -119,23 +149,73 @@ std::vector<vec2> CBuilderRope::BuildVisualPoints(vec2 PosA, vec2 PosB) const
 	if(Len < 1.0f)
 		return vPoints;
 
-	const float Stretch = maximum(0.0f, Len - m_RestLength);
-	const float Spacing = std::clamp(32.0f + Stretch * 0.12f, 32.0f, 56.0f);
-	const int PointCount = std::clamp((int)(Len / Spacing), 1, 48);
+	const float Spacing = 32.0f;
+	const int MaxPoints = 48;
 	const vec2 Delta = PosB - PosA;
+	const vec2 Dir = Delta / Len;
 	const float Slack = maximum(0.0f, m_RestLength - Len);
 	const float Sag = minimum(48.0f, Slack * 0.22f + 4.0f);
 
-	vPoints.reserve(PointCount + 1);
-	for(int i = 0; i <= PointCount; i++)
+	vPoints.reserve(std::min(MaxPoints, (int)(Len / Spacing) + 2));
+	for(float Along = 0.0f; Along < Len - 12.0f && (int)vPoints.size() < MaxPoints - 1; Along += Spacing)
 	{
-		const float t = (float)i / (float)PointCount;
-		vec2 Pos = PosA + Delta * t;
+		const float t = Along / Len;
+		vec2 Pos = PosA + Dir * Along;
 		if(Slack > 0.0f)
 			Pos.y += sinf(t * pi) * Sag;
 		vPoints.push_back(Pos);
 	}
+	if((int)vPoints.size() < MaxPoints)
+		vPoints.push_back(PosB);
 	return vPoints;
+}
+
+bool CBuilderRope::IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit) const
+{
+	vec2 PosA;
+	vec2 PosB;
+	if(!GetAnchorPos(m_AnchorA, &PosA) || !GetAnchorPos(m_AnchorB, &PosB))
+		return false;
+
+	if(SegmentsIntersect(From, To, PosA, PosB))
+	{
+		if(pOutHit)
+			*pOutHit = (PosA + PosB) * 0.5f;
+		return true;
+	}
+
+	vec2 ClosestOnAim;
+	const float D1 = DistancePointSegment(PosA, From, To, &ClosestOnAim);
+	float BestDist = D1;
+	vec2 BestHit = ClosestOnAim;
+
+	const float D2 = DistancePointSegment(PosB, From, To, &ClosestOnAim);
+	if(D2 < BestDist)
+	{
+		BestDist = D2;
+		BestHit = ClosestOnAim;
+	}
+
+	vec2 ClosestOnRope;
+	const float D3 = DistancePointSegment(From, PosA, PosB, &ClosestOnRope);
+	if(D3 < BestDist)
+	{
+		BestDist = D3;
+		BestHit = ClosestOnRope;
+	}
+
+	const float D4 = DistancePointSegment(To, PosA, PosB, &ClosestOnRope);
+	if(D4 < BestDist)
+	{
+		BestDist = D4;
+		BestHit = ClosestOnRope;
+	}
+
+	if(BestDist > 18.0f)
+		return false;
+	if(pOutHit)
+		*pOutHit = BestHit;
+	return true;
 }
 
 void CBuilderRope::Tick()

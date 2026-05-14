@@ -51,6 +51,7 @@ public:
 	void Tick() override;
 	void Snap(int SnappingClient) override;
 	int GetOwnerId() const override { return m_OwnerId; }
+	bool IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit = nullptr) const;
 
 	static bool GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos);
 };
