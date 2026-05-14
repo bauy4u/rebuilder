@@ -14,6 +14,7 @@
 #include "../entities/builder_winch.h"
 #include "../entities/demolish_preview.h"
 #include "../entities/flowing_freeze.h"
+#include "../entities/physical_tool_selector.h"
 #include "../entities/physical_block.h"
 #include "../entities/rope_style_selector.h"
 #include <game/mapitems.h>
@@ -98,6 +99,7 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) 
 		m_aPlayerRopeAnchor[i] = SBuilderRopeAnchor();
 		m_aPlayerRopeStyle[i] = ROPESTYLE_FREEZE;
 		m_apPlayerOperatingWinch[i] = nullptr;
+		m_aPlayerPhysicalTool[i] = PHYSICALTOOL_WINCH;
 		for(int j = 0; j < 3; j++) m_aPlayerStageLaserIds[i][j] = -1;
 
     }  
@@ -147,6 +149,7 @@ void CGameControllerBuilder::OnCharacterSpawn(class CCharacter *pChr)
 	m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
         m_aPlayerHasRopeAnchor[ClientId] = false;
         m_apPlayerOperatingWinch[ClientId] = nullptr;
+        m_aPlayerPhysicalTool[ClientId] = PHYSICALTOOL_WINCH;
 	    m_aPlayerBroadcastTick[ClientId] = 0;  
         m_aPlayerSelectionExitTick[ClientId] = 0;
           
@@ -176,6 +179,7 @@ void CGameControllerBuilder::OnPlayerConnect(class CPlayer *pPlayer)
     m_aPlayerRopeAnchor[ClientId] = SBuilderRopeAnchor();
     m_aPlayerRopeStyle[ClientId] = ROPESTYLE_FREEZE;
     m_apPlayerOperatingWinch[ClientId] = nullptr;
+    m_aPlayerPhysicalTool[ClientId] = PHYSICALTOOL_WINCH;
       
     // 发送欢迎消息   
 }  
@@ -369,13 +373,7 @@ void CGameControllerBuilder::Tick()
 		}
 		else if(Stage == SELECTSTAGE_PHYSICAL_TOOL)
 		{
-			if((pChr->GetCore().m_Input.m_Fire & 1) &&
-				Server()->Tick() - m_aPlayerSelectionExitTick[i] > Server()->TickSpeed() / 4)
-			{
-				m_aPlayerSelectionStage[i] = SELECTSTAGE_NONE;
-				m_aPlayerSuppressPlacementUntilFireRelease[i] = true;
-				SendImmediateBroadcast(i);
-			}
+			// Tool selectors handle hover/click themselves while this stage locks movement.
 		}
         }
         else if(m_aPlayerSuppressPlacementUntilFireRelease[i] && !(pChr->GetCore().m_Input.m_Fire & 1))
@@ -400,6 +398,10 @@ void CGameControllerBuilder::Tick()
             {  
                 CreateDemolishPreview(i);  
             }  
+            else if(pChr->GetActiveWeapon() == WEAPON_GRENADE)
+            {
+                CreatePhysicalToolPreview(i);
+            }
         }  
         HandlePlayerBroadcast(i);
     }  
@@ -431,8 +433,17 @@ void CGameControllerBuilder::CheckWeaponSwitch(class CCharacter *pChr)
             // 如果在建造模式，先退出  
             if(IsInBuildMode(ClientId))  
                 ExitBuildMode(ClientId);  
+            ClearPlayerPreviewEntities(ClientId);
             EnterDemolishMode(ClientId);  
         }  
+        else if(CurrentWeapon == WEAPON_GRENADE)
+        {
+            if(IsInBuildMode(ClientId))
+                ExitBuildMode(ClientId);
+            if(IsInDemolishMode(ClientId))
+                ExitDemolishMode(ClientId);
+            CreatePhysicalToolPreview(ClientId);
+        }
         // 武器从枪械切换到其他武器 - 退出建造模式  
         else if(m_aPlayerLastWeapon[ClientId] == WEAPON_GUN && IsInBuildMode(ClientId))  
         {  
@@ -443,6 +454,10 @@ void CGameControllerBuilder::CheckWeaponSwitch(class CCharacter *pChr)
         {  
             ExitDemolishMode(ClientId);  
         }  
+        else if(m_aPlayerLastWeapon[ClientId] == WEAPON_GRENADE && CurrentWeapon != WEAPON_GRENADE)
+        {
+            ClearPlayerPreviewEntities(ClientId);
+        }
           
         // 更新记录的武器状态  
         m_aPlayerLastWeapon[ClientId] = CurrentWeapon;  
@@ -525,6 +540,23 @@ void CGameControllerBuilder::CreateBuilderBlockPreview(int ClientId)
     }
       
     m_vpPlayerPreviewEntities[ClientId].push_back(pBlock);  
+}
+
+void CGameControllerBuilder::CreatePhysicalToolPreview(int ClientId)
+{
+	CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
+	if(!pPlayer || !pPlayer->GetCharacter())
+		return;
+	if(m_aPlayerSelectionStage[ClientId] != SELECTSTAGE_NONE)
+		return;
+
+	ClearPlayerPreviewEntities(ClientId);
+
+	if(m_aPlayerPhysicalTool[ClientId] == PHYSICALTOOL_WINCH)
+	{
+		CBuilderWinch *pWinch = new CBuilderWinch(&GameServer()->m_World, pPlayer->GetCharacter()->GetPos(), ClientId, true);
+		m_vpPlayerPreviewEntities[ClientId].push_back(pWinch);
+	}
 }
   
 void CGameControllerBuilder::ClearPlayerPreviewEntities(int ClientId)
@@ -875,6 +907,7 @@ bool CGameControllerBuilder::HandlePhysicalToolFire(CCharacter *pChr, vec2 Direc
 
 	if(CBuilderWinch *pWinch = FindUsableWinchNear(ClientId, pChr->GetPos()))
 	{
+		ClearPlayerPreviewEntities(ClientId);
 		m_apPlayerOperatingWinch[ClientId] = pWinch;
 		m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_WINCH_LENGTH;
 		m_aPlayerLockedPosition[ClientId] = pChr->GetPos();
@@ -885,29 +918,6 @@ bool CGameControllerBuilder::HandlePhysicalToolFire(CCharacter *pChr, vec2 Direc
 		return true;
 	}
 
-	const float Reach = pChr->Tuning()->m_LaserReach;
-	vec2 To = ProjStartPos + Direction * Reach;
-	vec2 CollisionPos;
-	vec2 BeforeCollisionPos;
-	if(GameServer()->Collision()->IntersectLine(ProjStartPos, To, &CollisionPos, &BeforeCollisionPos))
-		To = BeforeCollisionPos;
-	const vec2 GridPos = vec2(floor(To.x / 32.0f) * 32.0f + 16.0f, floor(To.y / 32.0f) * 32.0f + 16.0f);
-
-	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
-		pEnt; pEnt = pEnt->TypeNext())
-	{
-		CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
-		if(pWinch && !pWinch->IsMarkedForDestroy() && pWinch->GetOwnerId() == ClientId && distance(pWinch->GetAttachPos(), GridPos) < 24.0f)
-		{
-			GameServer()->SendChatTarget(ClientId, "这里已经有铰轮");
-			return true;
-		}
-	}
-
-	new CBuilderWinch(&GameServer()->m_World, GridPos, ClientId);
-	GameServer()->CreateHammerHit(GridPos, pChr->TeamMask());
-	GameServer()->CreateSound(pChr->GetPos(), SOUND_GRENADE_FIRE, pChr->TeamMask());
-	GameServer()->SendChatTarget(ClientId, "已放置铰轮");
 	return true;
 }
 
@@ -1221,6 +1231,24 @@ bool CGameControllerBuilder::OnBuilderBlockPlaced(int ClientId, vec2 Pos, CBuild
     }
 
     return true;
+}
+
+bool CGameControllerBuilder::OnBuilderWinchPlaced(int ClientId, vec2 Pos, CBuilderWinch *pWinch)
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS || !pWinch)
+		return false;
+
+	auto &vpEntities = m_vpPlayerPreviewEntities[ClientId];
+	vpEntities.erase(std::remove(vpEntities.begin(), vpEntities.end(), pWinch), vpEntities.end());
+	m_aPlayerLastPlacePos[ClientId] = Pos;
+
+	GameServer()->CreateHammerHit(Pos);
+	GameServer()->SendChatTarget(ClientId, "已放置铰轮");
+
+	CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
+	if(pPlayer && pPlayer->GetCharacter() && pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_GRENADE && m_aPlayerSelectionStage[ClientId] == SELECTSTAGE_NONE)
+		CreatePhysicalToolPreview(ClientId);
+	return true;
 }
 
 
@@ -1795,6 +1823,12 @@ void CGameControllerBuilder::ExitSelectionMode(int ClientId)
         // 为新创建的预览实体设置冷却  
 
     }  
+    else
+    {
+        CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
+        if(pPlayer && pPlayer->GetCharacter() && pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_GRENADE)
+            CreatePhysicalToolPreview(ClientId);
+    }
       
     // 发送退出选择模式提示  
     m_aPlayerBroadcastTick[ClientId] = 0;  
@@ -1814,12 +1848,55 @@ void CGameControllerBuilder::EnterPhysicalToolSelectionMode(int ClientId)
 	m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
 	m_aPlayerLockedPosition[ClientId] = pPlayer->GetCharacter()->GetPos();
 	m_aPlayerSelectionExitTick[ClientId] = Server()->Tick();
+	ClearPlayerPreviewEntities(ClientId);
+	CreatePhysicalToolSelectionPreview(ClientId);
 	SendImmediateBroadcast(ClientId);
+}
+
+void CGameControllerBuilder::CreatePhysicalToolSelectionPreview(int ClientId)
+{
+	CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
+	if(!pPlayer || !pPlayer->GetCharacter())
+		return;
+
+	ClearPlayerPreviewEntities(ClientId);
+
+	const vec2 PlayerPos = m_aPlayerLockedPosition[ClientId];
+	const vec2 SelectorPos = PlayerPos + vec2(0.0f, -170.0f);
+	CPhysicalToolSelector *pSelector = new CPhysicalToolSelector(&GameServer()->m_World, SelectorPos, ClientId, PHYSICALTOOL_WINCH);
+	m_vpPlayerPreviewEntities[ClientId].push_back(pSelector);
+}
+
+void CGameControllerBuilder::OnPhysicalToolSelected(int ClientId, int Tool)
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return;
+	if(Tool < 0 || Tool >= NUM_PHYSICALTOOLS)
+		Tool = PHYSICALTOOL_WINCH;
+
+	m_aPlayerPhysicalTool[ClientId] = Tool;
+	m_aPlayerSelectionExitTick[ClientId] = Server()->Tick();
+	ExitSelectionMode(ClientId);
+	m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = true;
+}
+
+int CGameControllerBuilder::GetHoveredPhysicalTool(int ClientId)
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return -1;
+	for(CPreviewableEntity *pEntity : m_vpPlayerPreviewEntities[ClientId])
+	{
+		CPhysicalToolSelector *pSelector = dynamic_cast<CPhysicalToolSelector *>(pEntity);
+		if(pSelector && pSelector->IsHovered())
+			return pSelector->GetTool();
+	}
+	return -1;
 }
 
 const char *CGameControllerBuilder::GetPhysicalToolName(int ClientId) const
 {
-	(void)ClientId;
+	if(ClientId >= 0 && ClientId < MAX_CLIENTS && m_aPlayerPhysicalTool[ClientId] == PHYSICALTOOL_WINCH)
+		return "铰轮";
 	return "铰轮";
 }
 
@@ -2010,8 +2087,12 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
         }
         else if(iStage == SELECTSTAGE_PHYSICAL_TOOL)
         {
+            const int HoveredTool = GetHoveredPhysicalTool(ClientId);
             char aBuf[96];
-            str_format(aBuf, sizeof(aBuf), "物理工具:%s  左键确认", GetPhysicalToolName(ClientId));
+            if(HoveredTool >= 0)
+                str_format(aBuf, sizeof(aBuf), "物理工具:%s", HoveredTool == PHYSICALTOOL_WINCH ? "铰轮" : GetPhysicalToolName(ClientId));
+            else
+                str_format(aBuf, sizeof(aBuf), "物理工具:%s  左键选择", GetPhysicalToolName(ClientId));
             GameServer()->SendBroadcast(aBuf, ClientId);
         }
         else if(iStage == SELECTSTAGE_ROPE_STYLE)

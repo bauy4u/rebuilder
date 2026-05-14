@@ -2752,6 +2752,8 @@ if(SERVER)
     entities/builder_rope.h
     entities/builder_winch.cpp
     entities/builder_winch.h
+    entities/physical_tool_selector.cpp
+    entities/physical_tool_selector.h
     entities/builderpreview.cpp
     entities/builderpreview.h
     entities/character.cpp

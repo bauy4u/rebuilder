@@ -31,6 +31,12 @@ enum ESelectionStage
 	SELECTSTAGE_PHYSICAL_TOOL = 6,
 };
 
+enum EPhysicalTool
+{
+	PHYSICALTOOL_WINCH = 0,
+	NUM_PHYSICALTOOLS,
+};
+
 enum ERopeStyle
 {
 	ROPESTYLE_FREEZE = 0,
@@ -63,6 +69,7 @@ protected:
 	SBuilderRopeAnchor m_aPlayerRopeAnchor[MAX_CLIENTS];
 	int m_aPlayerRopeStyle[MAX_CLIENTS];
 	CBuilderWinch *m_apPlayerOperatingWinch[MAX_CLIENTS];
+	int m_aPlayerPhysicalTool[MAX_CLIENTS];
 	
 
     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
@@ -130,6 +137,7 @@ public:
       
     // 预览实体管理方法  
 	void CreateBuilderBlockPreview(int ClientId);
+	void CreatePhysicalToolPreview(int ClientId);
 	void ClearPlayerPreviewEntities(int ClientId);
 	void OnPreviewEntityDestroyed(int ClientId, class CPreviewableEntity *pEntity);
 	virtual bool AreBuildToolsEnabled(int ClientId) const { return true; }
@@ -137,6 +145,7 @@ public:
 	bool OnWeaponFire(class CCharacter *pChr, int Weapon, vec2 Direction, vec2 ProjStartPos) override;
 
     virtual bool OnBuilderBlockPlaced(int ClientId, vec2 Pos, class CBuilderBlock* pBlock);
+	virtual bool OnBuilderWinchPlaced(int ClientId, vec2 Pos, CBuilderWinch *pWinch);
 
     // 拆除模式管理方法  
     void EnterDemolishMode(int ClientId);  
@@ -173,6 +182,9 @@ public:
 	int GetRopeLaserType(int ClientId) const;
 	const char *GetRopeStyleName(int Style) const;
 	void EnterPhysicalToolSelectionMode(int ClientId);
+	void CreatePhysicalToolSelectionPreview(int ClientId);
+	void OnPhysicalToolSelected(int ClientId, int Tool);
+	int GetHoveredPhysicalTool(int ClientId);
 	const char *GetPhysicalToolName(int ClientId) const;
 
     void SendImmediateBroadcast(int ClientId);
