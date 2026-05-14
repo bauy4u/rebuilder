@@ -7,12 +7,14 @@
 
 class CPhysicalBlock;
 class CBuilderBlock;
+class CBuilderWinch;
 
 enum class ERopeAnchorType
 {
 	NONE = 0,
 	GROUND,
 	BUILDER_BLOCK,
+	WINCH,
 	PHYSICAL_BLOCK,
 };
 
@@ -22,6 +24,7 @@ struct SBuilderRopeAnchor
 	vec2 m_Pos = vec2(0.0f, 0.0f);
 	CPhysicalBlock *m_pBlock = nullptr;
 	CBuilderBlock *m_pBuilderBlock = nullptr;
+	CBuilderWinch *m_pWinch = nullptr;
 	vec2 m_LocalPos = vec2(0.0f, 0.0f);
 	int m_BlockOwner = -1;
 	int m_BlockType = -1;
@@ -52,6 +55,9 @@ public:
 	void Snap(int SnappingClient) override;
 	int GetOwnerId() const override { return m_OwnerId; }
 	bool IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit = nullptr) const;
+	float GetRestLength() const { return m_RestLength; }
+	void SetRestLength(float Length);
+	void OnWinchDestroyed(CBuilderWinch *pWinch);
 
 	static bool GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos);
 };

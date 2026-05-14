@@ -1,5 +1,6 @@
 #include "builder_rope.h"
 
+#include "builder_winch.h"
 #include "physical_block.h"
 
 #include <algorithm>
@@ -52,10 +53,18 @@ CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRo
 		m_RestLength = maximum(distance(PosA, PosB), 32.0f);
 	}
 	GameWorld()->InsertEntity(this);
+	if(m_AnchorA.m_Type == ERopeAnchorType::WINCH && m_AnchorA.m_pWinch)
+		m_AnchorA.m_pWinch->BindRope(this);
+	if(m_AnchorB.m_Type == ERopeAnchorType::WINCH && m_AnchorB.m_pWinch)
+		m_AnchorB.m_pWinch->BindRope(this);
 }
 
 CBuilderRope::~CBuilderRope()
 {
+	if(m_AnchorA.m_Type == ERopeAnchorType::WINCH && m_AnchorA.m_pWinch)
+		m_AnchorA.m_pWinch->UnbindRope(this);
+	if(m_AnchorB.m_Type == ERopeAnchorType::WINCH && m_AnchorB.m_pWinch)
+		m_AnchorB.m_pWinch->UnbindRope(this);
 	for(int Id : m_vPointIds)
 		Server()->SnapFreeId(Id);
 }
@@ -75,6 +84,13 @@ bool CBuilderRope::GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOu
 	if(Anchor.m_Type == ERopeAnchorType::BUILDER_BLOCK)
 	{
 		*pOutPos = Anchor.m_Pos;
+		return true;
+	}
+	if(Anchor.m_Type == ERopeAnchorType::WINCH)
+	{
+		if(!Anchor.m_pWinch || Anchor.m_pWinch->IsMarkedForDestroy())
+			return false;
+		*pOutPos = Anchor.m_pWinch->GetAttachPos();
 		return true;
 	}
 	if(Anchor.m_Type == ERopeAnchorType::PHYSICAL_BLOCK)
@@ -103,6 +119,10 @@ bool CBuilderRope::IsVisibleTo(int SnappingClient)
 	if(m_AnchorA.m_Type == ERopeAnchorType::BUILDER_BLOCK && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
 		return false;
 	if(m_AnchorB.m_Type == ERopeAnchorType::BUILDER_BLOCK && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorA.m_Type == ERopeAnchorType::WINCH && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorB.m_Type == ERopeAnchorType::WINCH && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
 		return false;
 	return true;
 }
@@ -140,6 +160,20 @@ void CBuilderRope::ApplyElasticForces(vec2 PosA, vec2 PosB)
 		m_AnchorA.m_pBlock->ApplyRopeForce(m_AnchorA.m_LocalPos, Dir * Pull);
 	if(m_AnchorB.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && m_AnchorB.m_pBlock && !m_AnchorB.m_pBlock->IsMarkedForDestroy())
 		m_AnchorB.m_pBlock->ApplyRopeForce(m_AnchorB.m_LocalPos, -Dir * Pull);
+}
+
+void CBuilderRope::SetRestLength(float Length)
+{
+	m_RestLength = std::clamp(Length, 32.0f, 960.0f);
+}
+
+void CBuilderRope::OnWinchDestroyed(CBuilderWinch *pWinch)
+{
+	if(m_AnchorA.m_Type == ERopeAnchorType::WINCH && m_AnchorA.m_pWinch == pWinch)
+		m_AnchorA.m_pWinch = nullptr;
+	if(m_AnchorB.m_Type == ERopeAnchorType::WINCH && m_AnchorB.m_pWinch == pWinch)
+		m_AnchorB.m_pWinch = nullptr;
+	Reset();
 }
 
 std::vector<vec2> CBuilderRope::BuildVisualPoints(vec2 PosA, vec2 PosB) const

@@ -2161,7 +2161,7 @@ void CGameContext::OnMessage(int MsgId, CUnpacker *pUnpacker, int ClientId)
 					CCharacter *pChr = GetPlayerChar(ClientId);
 					const bool CanUseBuilderF3 = pBuilderController->IsInBuildMode(ClientId) ||
 						pBuilderController->IsInSelectionMode(ClientId) ||
-						(pChr && pChr->GetActiveWeapon() == WEAPON_SHOTGUN);
+						(pChr && (pChr->GetActiveWeapon() == WEAPON_SHOTGUN || pChr->GetActiveWeapon() == WEAPON_GRENADE));
 					if(CanUseBuilderF3 && pVoteMsg->m_Vote == 1)
 					{
 						pBuilderController->HandleF3Input(ClientId);

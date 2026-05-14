@@ -11,6 +11,7 @@
 #include <game/version.h>  
 #include "../entities/builder_block.h"  
 #include "../entities/builder_rope.h"
+#include "../entities/builder_winch.h"
 #include "../entities/demolish_preview.h"
 #include "../entities/flowing_freeze.h"
 #include "../entities/physical_block.h"
@@ -96,6 +97,7 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) 
 		m_aPlayerHasRopeAnchor[i] = false;
 		m_aPlayerRopeAnchor[i] = SBuilderRopeAnchor();
 		m_aPlayerRopeStyle[i] = ROPESTYLE_FREEZE;
+		m_apPlayerOperatingWinch[i] = nullptr;
 		for(int j = 0; j < 3; j++) m_aPlayerStageLaserIds[i][j] = -1;
 
     }  
@@ -136,6 +138,7 @@ void CGameControllerBuilder::OnCharacterSpawn(class CCharacter *pChr)
         int ClientId = pChr->GetPlayer()->GetCid();  
         pChr->GiveWeapon(WEAPON_LASER);
         pChr->GiveWeapon(WEAPON_SHOTGUN);
+        pChr->GiveWeapon(WEAPON_GRENADE);
           
         // 重置玩家状态  
         m_aPlayerLastWeapon[ClientId] = WEAPON_GUN;  
@@ -143,6 +146,7 @@ void CGameControllerBuilder::OnCharacterSpawn(class CCharacter *pChr)
         m_aPlayerInDemolishMode[ClientId] = false;
 	m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
         m_aPlayerHasRopeAnchor[ClientId] = false;
+        m_apPlayerOperatingWinch[ClientId] = nullptr;
 	    m_aPlayerBroadcastTick[ClientId] = 0;  
         m_aPlayerSelectionExitTick[ClientId] = 0;
           
@@ -171,6 +175,7 @@ void CGameControllerBuilder::OnPlayerConnect(class CPlayer *pPlayer)
     m_aPlayerHasRopeAnchor[ClientId] = false;
     m_aPlayerRopeAnchor[ClientId] = SBuilderRopeAnchor();
     m_aPlayerRopeStyle[ClientId] = ROPESTYLE_FREEZE;
+    m_apPlayerOperatingWinch[ClientId] = nullptr;
       
     // 发送欢迎消息   
 }  
@@ -189,6 +194,7 @@ void CGameControllerBuilder::OnPlayerDisconnect(class CPlayer *pPlayer, const ch
     m_aPlayerInDemolishMode[ClientId] = false;
     m_aPlayerHasRopeAnchor[ClientId] = false;
     m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
+    m_apPlayerOperatingWinch[ClientId] = nullptr;
     m_aPlayerBroadcastTick[ClientId] = 0;
     m_aPlayerSelectionExitTick[ClientId] = 0;
     m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
@@ -323,6 +329,44 @@ void CGameControllerBuilder::Tick()
         			SendImmediateBroadcast(i);
         		}
         	}
+		else if(Stage == SELECTSTAGE_WINCH_LENGTH)
+		{
+			CBuilderWinch *pWinch = m_apPlayerOperatingWinch[i];
+			CBuilderRope *pRope = pWinch ? pWinch->GetRope() : nullptr;
+			if(!pWinch || pWinch->IsMarkedForDestroy() || !pRope)
+			{
+				m_aPlayerSelectionStage[i] = SELECTSTAGE_NONE;
+				m_apPlayerOperatingWinch[i] = nullptr;
+				SendImmediateBroadcast(i);
+			}
+			else
+			{
+				int NextWheel = (int)(unsigned char)pChr->GetCore().m_Input.m_NextWeapon;
+				int PrevWheel = (int)(unsigned char)pChr->GetCore().m_Input.m_PrevWeapon;
+				int NextPresses = (NextWheel - m_aPlayerPrevNextWeapon[i] + 256) % 256;
+				int PrevPresses = (PrevWheel - m_aPlayerPrevPrevWeapon[i] + 256) % 256;
+				float NewLength = pRope->GetRestLength();
+				if(NextPresses > 0 && NextPresses < 128)
+					NewLength += NextPresses * 16.0f;
+				if(PrevPresses > 0 && PrevPresses < 128)
+					NewLength -= PrevPresses * 16.0f;
+				if(NewLength != pRope->GetRestLength())
+				{
+					pRope->SetRestLength(NewLength);
+					SendImmediateBroadcast(i);
+				}
+				m_aPlayerPrevNextWeapon[i] = NextWheel;
+				m_aPlayerPrevPrevWeapon[i] = PrevWheel;
+				if((pChr->GetCore().m_Input.m_Fire & 1) &&
+					Server()->Tick() - m_aPlayerSelectionExitTick[i] > Server()->TickSpeed() / 4)
+				{
+					m_aPlayerSelectionStage[i] = SELECTSTAGE_NONE;
+					m_apPlayerOperatingWinch[i] = nullptr;
+					m_aPlayerSuppressPlacementUntilFireRelease[i] = true;
+					SendImmediateBroadcast(i);
+				}
+			}
+		}
         }
         else if(m_aPlayerSuppressPlacementUntilFireRelease[i] && !(pChr->GetCore().m_Input.m_Fire & 1))
         {
@@ -521,6 +565,8 @@ bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Dir
 		return HandleRopeToolFire(pChr, Direction, ProjStartPos);
 	if(Weapon == WEAPON_HAMMER && HandleRopeHammerFire(pChr, Direction, ProjStartPos))
 		return true;
+	if(Weapon == WEAPON_GRENADE)
+		return HandlePhysicalToolFire(pChr, Direction, ProjStartPos);
 	if(Weapon != WEAPON_LASER)
 		return false;
 
@@ -609,6 +655,30 @@ bool CGameControllerBuilder::GetRopeAimTargetFromCharacter(CCharacter *pChr, SBu
 		BestAnchor.m_BlockOwner = pBlock->GetOwnerId();
 		BestAnchor.m_BlockType = pBlock->GetBlockType();
 		str_copy(aBestLabel, pBlock->GetBlockType() == 2 ? "phyHOOK" : "phyNOHOOK");
+		Found = true;
+	}
+
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
+		if(!pWinch || pWinch->IsMarkedForDestroy() || !pWinch->CanBindRope())
+			continue;
+		if(!IsBlockVisibleTo(pWinch->GetOwnerId(), ClientId))
+			continue;
+		vec2 Hit;
+		if(!pWinch->IntersectSegment(From, To, &Hit))
+			continue;
+		const float Dist = distance(From, Hit);
+		if(Dist >= BestDist)
+			continue;
+		BestDist = Dist;
+		BestAnchor = SBuilderRopeAnchor();
+		BestAnchor.m_Type = ERopeAnchorType::WINCH;
+		BestAnchor.m_Pos = Hit;
+		BestAnchor.m_pWinch = pWinch;
+		BestAnchor.m_BlockOwner = pWinch->GetOwnerId();
+		str_copy(aBestLabel, "铰轮");
 		Found = true;
 	}
 
@@ -770,6 +840,54 @@ bool CGameControllerBuilder::HandleRopeHammerFire(CCharacter *pChr, vec2 Directi
 	return true;
 }
 
+bool CGameControllerBuilder::HandlePhysicalToolFire(CCharacter *pChr, vec2 Direction, vec2 ProjStartPos)
+{
+	if(!pChr || !pChr->GetPlayer())
+		return false;
+	const int ClientId = pChr->GetPlayer()->GetCid();
+	if(m_aPlayerSelectionStage[ClientId] == SELECTSTAGE_WINCH_LENGTH)
+		return true;
+	if(m_aPlayerSelectionStage[ClientId] != SELECTSTAGE_NONE || m_aPlayerSuppressPlacementUntilFireRelease[ClientId])
+		return true;
+
+	if(CBuilderWinch *pWinch = FindUsableWinchNear(ClientId, pChr->GetPos()))
+	{
+		m_apPlayerOperatingWinch[ClientId] = pWinch;
+		m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_WINCH_LENGTH;
+		m_aPlayerLockedPosition[ClientId] = pChr->GetPos();
+		m_aPlayerSelectionExitTick[ClientId] = Server()->Tick();
+		m_aPlayerPrevNextWeapon[ClientId] = (int)(unsigned char)pChr->GetCore().m_Input.m_NextWeapon;
+		m_aPlayerPrevPrevWeapon[ClientId] = (int)(unsigned char)pChr->GetCore().m_Input.m_PrevWeapon;
+		SendImmediateBroadcast(ClientId);
+		return true;
+	}
+
+	const float Reach = pChr->Tuning()->m_LaserReach;
+	vec2 To = ProjStartPos + Direction * Reach;
+	vec2 CollisionPos;
+	vec2 BeforeCollisionPos;
+	if(GameServer()->Collision()->IntersectLine(ProjStartPos, To, &CollisionPos, &BeforeCollisionPos))
+		To = BeforeCollisionPos;
+	const vec2 GridPos = vec2(round_to_int(To.x / 32.0f) * 32.0f + 16.0f, round_to_int(To.y / 32.0f) * 32.0f + 16.0f);
+
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
+		if(pWinch && !pWinch->IsMarkedForDestroy() && pWinch->GetOwnerId() == ClientId && distance(pWinch->GetAttachPos(), GridPos) < 24.0f)
+		{
+			GameServer()->SendChatTarget(ClientId, "这里已经有铰轮");
+			return true;
+		}
+	}
+
+	new CBuilderWinch(&GameServer()->m_World, GridPos, ClientId);
+	GameServer()->CreateHammerHit(GridPos, pChr->TeamMask());
+	GameServer()->CreateSound(pChr->GetPos(), SOUND_GRENADE_FIRE, pChr->TeamMask());
+	GameServer()->SendChatTarget(ClientId, "已放置铰轮");
+	return true;
+}
+
 bool CGameControllerBuilder::WouldRopeStartEmbedded(const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB)
 {
 	vec2 PosA;
@@ -807,6 +925,54 @@ bool CGameControllerBuilder::WouldRopeStartEmbedded(const SBuilderRopeAnchor &An
 	}
 
 	return false;
+}
+
+CBuilderWinch *CGameControllerBuilder::FindUsableWinchNear(int ClientId, vec2 Pos)
+{
+	CBuilderWinch *pBest = nullptr;
+	float BestDist = 96.0f;
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
+		if(!pWinch || pWinch->IsMarkedForDestroy() || !pWinch->HasUsableRope())
+			continue;
+		if(!IsBlockVisibleTo(pWinch->GetOwnerId(), ClientId))
+			continue;
+		const float Dist = distance(Pos, pWinch->GetAttachPos());
+		if(Dist >= BestDist)
+			continue;
+		BestDist = Dist;
+		pBest = pWinch;
+	}
+	return pBest;
+}
+
+void CGameControllerBuilder::AttachNearbyWinchesToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, CPhysicalBlock *pPhysicalBlock)
+{
+	if(!pPhysicalBlock)
+		return;
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
+		if(!pWinch || pWinch->IsMarkedForDestroy() || pWinch->IsAttachedToPhysicalBlock())
+			continue;
+		if(pWinch->GetOwnerId() != pPhysicalBlock->GetOwnerId())
+			continue;
+		if(!IsBlockVisibleTo(pWinch->GetOwnerId(), ClientId))
+			continue;
+		for(CBuilderBlock *pGroupBlock : Group)
+		{
+			if(!pGroupBlock)
+				continue;
+			if(distance(pWinch->GetAttachPos(), pGroupBlock->GetPos()) <= 48.0f)
+			{
+				pWinch->AttachToPhysicalBlock(pPhysicalBlock);
+				break;
+			}
+		}
+	}
 }
 
 CBuilderBlock *CGameControllerBuilder::IntersectActivatableBlock(int ClientId, vec2 From, vec2 To)
@@ -854,7 +1020,8 @@ bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *
 	vLocalCells.reserve(Group.size());
 	for(CBuilderBlock *pGroupBlock : Group)
 		vLocalCells.push_back(pGroupBlock->GetPos() - Pos);
-	new CPhysicalBlock(&GameServer()->m_World, Pos, OwnerId, pBlock->GetBlockType(), vLocalCells);
+	CPhysicalBlock *pPhysicalBlock = new CPhysicalBlock(&GameServer()->m_World, Pos, OwnerId, pBlock->GetBlockType(), vLocalCells);
+	AttachNearbyWinchesToPhysicalBlock(ClientId, Group, pPhysicalBlock);
 
 	static const int dx[] = {0, 1, 0, -1};
 	static const int dy[] = {-1, 0, 1, 0};
@@ -1532,6 +1699,12 @@ void CGameControllerBuilder::HandleF3Input(int ClientId)
         EnterRopeStyleSelectionMode(ClientId);
         return;
     }
+    if(pChr && pChr->GetActiveWeapon() == WEAPON_GRENADE)
+    {
+        GameServer()->SendChatTarget(ClientId, "当前物理工具为铰轮");
+        SendImmediateBroadcast(ClientId);
+        return;
+    }
 
     if(!AllowBlockSelection(ClientId))
         return;
@@ -1587,6 +1760,7 @@ void CGameControllerBuilder::ExitSelectionMode(int ClientId)
       
     m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;  
     m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
+    m_apPlayerOperatingWinch[ClientId] = nullptr;
       
     // 清理选择预览实体  
     ClearPlayerPreviewEntities(ClientId);  
@@ -1777,6 +1951,21 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
         	str_format(aSpeedBuf, sizeof(aSpeedBuf), "选择速度: %d/255  滚轮调节 左键确认", m_aPlayerPendingForce[ClientId]);
         	GameServer()->SendBroadcast(aSpeedBuf, ClientId);
         }
+        else if(iStage == SELECTSTAGE_WINCH_LENGTH)
+        {
+            CBuilderWinch *pWinch = m_apPlayerOperatingWinch[ClientId];
+            CBuilderRope *pRope = pWinch ? pWinch->GetRope() : nullptr;
+            float Length = pRope ? pRope->GetRestLength() : 32.0f;
+            const int Steps = 18;
+            const int Filled = std::clamp((int)((Length - 32.0f) / (960.0f - 32.0f) * Steps + 0.5f), 0, Steps);
+            char aBar[32];
+            for(int i = 0; i < Steps; i++)
+                aBar[i] = i < Filled ? 'I' : ' ';
+            aBar[Steps] = '\0';
+            char aBuf[96];
+            str_format(aBuf, sizeof(aBuf), "操作绳长:短[%s]长  左键确认", aBar);
+            GameServer()->SendBroadcast(aBuf, ClientId);
+        }
         else if(iStage == SELECTSTAGE_ROPE_STYLE)
         {
             if(IsPlayerHoveringRopeStyleSelector(ClientId))
@@ -1825,6 +2014,14 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
             str_format(aBuf, sizeof(aBuf), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n绳索工具:向[%s]发射绳索%s端 | 外观:%s F3切换",
                 aTarget, m_aPlayerHasRopeAnchor[ClientId] ? "B" : "A", GetRopeStyleName(m_aPlayerRopeStyle[ClientId]));
             GameServer()->SendBroadcast(aBuf, ClientId);
+        }
+        else if(pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_GRENADE)
+        {
+            CBuilderWinch *pWinch = FindUsableWinchNear(ClientId, pPlayer->GetCharacter()->GetPos());
+            if(pWinch)
+                GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n按下[fire]操作铰轮", ClientId);
+            else
+                GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n物理套件:当前物理工具为铰轮 F3切换", ClientId);
         }
         else if(IsInDemolishMode(ClientId))  
         {  

@@ -15,6 +15,7 @@ class CBuilderBlock;
 class CBlockSelector;
 class CDoor;
 class CFlowingFreeze;
+class CBuilderWinch;
 
 
   
@@ -26,6 +27,7 @@ enum ESelectionStage
 	SELECTSTAGE_ANGLE = 2,
 	SELECTSTAGE_SPEED = 3,
 	SELECTSTAGE_ROPE_STYLE = 4,
+	SELECTSTAGE_WINCH_LENGTH = 5,
 };
 
 enum ERopeStyle
@@ -59,6 +61,7 @@ protected:
 	bool m_aPlayerHasRopeAnchor[MAX_CLIENTS];
 	SBuilderRopeAnchor m_aPlayerRopeAnchor[MAX_CLIENTS];
 	int m_aPlayerRopeStyle[MAX_CLIENTS];
+	CBuilderWinch *m_apPlayerOperatingWinch[MAX_CLIENTS];
 	
 
     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
@@ -203,7 +206,10 @@ public:
 	bool GetRopeAimTargetFromCharacter(class CCharacter *pChr, SBuilderRopeAnchor *pAnchor, char *pLabel, int LabelSize);
 	bool HandleRopeToolFire(class CCharacter *pChr, vec2 Direction, vec2 ProjStartPos);
 	bool HandleRopeHammerFire(class CCharacter *pChr, vec2 Direction, vec2 ProjStartPos);
+	bool HandlePhysicalToolFire(class CCharacter *pChr, vec2 Direction, vec2 ProjStartPos);
 	bool WouldRopeStartEmbedded(const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB);
+	CBuilderWinch *FindUsableWinchNear(int ClientId, vec2 Pos);
+	void AttachNearbyWinchesToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
     // 新增：门实体管理方法
     void CreateDoorForBlock(CBuilderBlock* pBlock);
     void RemoveDoorForBlock(CBuilderBlock* pBlock);
