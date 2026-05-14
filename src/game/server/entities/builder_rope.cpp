@@ -165,19 +165,11 @@ void CBuilderRope::Snap(int SnappingClient)
 
 	std::vector<vec2> vPoints = BuildVisualPoints(PosA, PosB);
 	EnsurePointIds((int)vPoints.size());
-	static const int s_aLaserTypes[] = {
-		LASERTYPE_RIFLE,
-		LASERTYPE_SHOTGUN,
-		LASERTYPE_DOOR,
-		LASERTYPE_FREEZE,
-		LASERTYPE_DRAGGER,
-		LASERTYPE_GUN,
-		LASERTYPE_PLASMA,
-	};
+	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
+	const int LaserType = pController ? pController->GetRopeLaserType(m_OwnerId) : LASERTYPE_FREEZE;
 	const int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
 	for(size_t i = 0; i < vPoints.size(); i++)
 	{
-		const int LaserType = s_aLaserTypes[i % std::size(s_aLaserTypes)];
 		const vec2 From = vPoints[i] + vec2(1.0f, 0.0f);
 		GameServer()->SnapLaserObject(
 			CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),

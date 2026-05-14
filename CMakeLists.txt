@@ -2744,6 +2744,8 @@ if(SERVER)
     ddracecommands.cpp
     entities/block_selector.cpp
     entities/block_selector.h
+    entities/rope_style_selector.cpp
+    entities/rope_style_selector.h
     entities/builder_block.cpp
     entities/builder_block.h
     entities/builder_rope.cpp

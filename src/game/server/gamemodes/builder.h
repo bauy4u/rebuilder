@@ -25,6 +25,15 @@ enum ESelectionStage
 	SELECTSTAGE_BLOCKTYPE = 1,
 	SELECTSTAGE_ANGLE = 2,
 	SELECTSTAGE_SPEED = 3,
+	SELECTSTAGE_ROPE_STYLE = 4,
+};
+
+enum ERopeStyle
+{
+	ROPESTYLE_FREEZE = 0,
+	ROPESTYLE_DOOR = 1,
+	ROPESTYLE_SHOTGUN = 2,
+	NUM_ROPESTYLES,
 };
 
 class CGameControllerBuilder : public CGameControllerDDRace  
@@ -49,6 +58,7 @@ protected:
 	bool m_aPlayerSuppressPlacementUntilFireRelease[MAX_CLIENTS];
 	bool m_aPlayerHasRopeAnchor[MAX_CLIENTS];
 	SBuilderRopeAnchor m_aPlayerRopeAnchor[MAX_CLIENTS];
+	int m_aPlayerRopeStyle[MAX_CLIENTS];
 	
 
     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
@@ -151,6 +161,13 @@ public:
     void ExitSelectionMode(int ClientId);  
     void CreateBlockSelectionPreview(int ClientId);
     void OnBlockTypeSelected(int ClientId, int BlockType);
+	void EnterRopeStyleSelectionMode(int ClientId);
+	void CreateRopeStyleSelectionPreview(int ClientId);
+	void OnRopeStyleSelected(int ClientId, int Style);
+	bool IsPlayerHoveringRopeStyleSelector(int ClientId);
+	int GetHoveredRopeStyle(int ClientId);
+	int GetRopeLaserType(int ClientId) const;
+	const char *GetRopeStyleName(int Style) const;
 
     void SendImmediateBroadcast(int ClientId);
 

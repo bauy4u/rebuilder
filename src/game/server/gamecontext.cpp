@@ -2158,7 +2158,11 @@ void CGameContext::OnMessage(int MsgId, CUnpacker *pUnpacker, int ClientId)
 					dbg_msg("vote", "Builder mode detected, vote value: %d, build mode: %s",
 							pVoteMsg->m_Vote, pBuilderController->IsInBuildMode(ClientId) ? "Yes" : "No");
 
-					if(pBuilderController->IsInBuildMode(ClientId) && pVoteMsg->m_Vote == 1)
+					CCharacter *pChr = GetPlayerChar(ClientId);
+					const bool CanUseBuilderF3 = pBuilderController->IsInBuildMode(ClientId) ||
+						pBuilderController->IsInSelectionMode(ClientId) ||
+						(pChr && pChr->GetActiveWeapon() == WEAPON_SHOTGUN);
+					if(CanUseBuilderF3 && pVoteMsg->m_Vote == 1)
 					{
 						pBuilderController->HandleF3Input(ClientId);
 						return; // 直接返回，不继续处理投票

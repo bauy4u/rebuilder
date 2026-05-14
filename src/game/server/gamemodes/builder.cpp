@@ -14,6 +14,7 @@
 #include "../entities/demolish_preview.h"
 #include "../entities/flowing_freeze.h"
 #include "../entities/physical_block.h"
+#include "../entities/rope_style_selector.h"
 #include <game/mapitems.h>
 #include "../entities/block_selector.h"
 #include <engine/shared/protocolglue.h>
@@ -94,6 +95,7 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer) 
 		m_aPlayerSuppressPlacementUntilFireRelease[i] = false;
 		m_aPlayerHasRopeAnchor[i] = false;
 		m_aPlayerRopeAnchor[i] = SBuilderRopeAnchor();
+		m_aPlayerRopeStyle[i] = ROPESTYLE_FREEZE;
 		for(int j = 0; j < 3; j++) m_aPlayerStageLaserIds[i][j] = -1;
 
     }  
@@ -168,6 +170,7 @@ void CGameControllerBuilder::OnPlayerConnect(class CPlayer *pPlayer)
     m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
     m_aPlayerHasRopeAnchor[ClientId] = false;
     m_aPlayerRopeAnchor[ClientId] = SBuilderRopeAnchor();
+    m_aPlayerRopeStyle[ClientId] = ROPESTYLE_FREEZE;
       
     // 发送欢迎消息   
 }  
@@ -662,6 +665,9 @@ bool CGameControllerBuilder::GetRopeAimTargetFromCharacter(CCharacter *pChr, SBu
 bool CGameControllerBuilder::HandleRopeToolFire(CCharacter *pChr, vec2 Direction, vec2 ProjStartPos)
 {
 	const int ClientId = pChr->GetPlayer()->GetCid();
+	if(m_aPlayerSelectionStage[ClientId] != SELECTSTAGE_NONE || m_aPlayerSuppressPlacementUntilFireRelease[ClientId])
+		return true;
+
 	SBuilderRopeAnchor Anchor;
 	char aLabel[32];
 	if(!GetRopeAimTargetFromCharacter(pChr, &Anchor, aLabel, sizeof(aLabel)))
@@ -1466,16 +1472,23 @@ void CGameControllerBuilder::OnBuilderBlockDemolished(int ClientId, vec2 Pos)
 	}
 void CGameControllerBuilder::HandleF3Input(int ClientId)
 {
-    if(!AllowBlockSelection(ClientId))
-        return;
     if(m_aPlayerSelectionStage[ClientId] != SELECTSTAGE_NONE)
     {
         ExitSelectionMode(ClientId);
+        return;
     }
-    else
+
+    CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
+    CCharacter *pChr = pPlayer ? pPlayer->GetCharacter() : nullptr;
+    if(pChr && pChr->GetActiveWeapon() == WEAPON_SHOTGUN)
     {
-        EnterSelectionMode(ClientId);
+        EnterRopeStyleSelectionMode(ClientId);
+        return;
     }
+
+    if(!AllowBlockSelection(ClientId))
+        return;
+    EnterSelectionMode(ClientId);
 } 
   
 bool CGameControllerBuilder::IsInSelectionMode(int ClientId) const  
@@ -1580,6 +1593,56 @@ void CGameControllerBuilder::CreateBlockSelectionPreview(int ClientId)
     dbg_msg("builder", "Created %d block selectors in arc formation for player %d", NumBlocks, ClientId);    
 }
 
+void CGameControllerBuilder::EnterRopeStyleSelectionMode(int ClientId)
+{
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+        return;
+
+    CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
+    if(!pPlayer || !pPlayer->GetCharacter())
+        return;
+
+    m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_ROPE_STYLE;
+    m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
+    m_aPlayerLockedPosition[ClientId] = pPlayer->GetCharacter()->GetPos();
+    ClearPlayerPreviewEntities(ClientId);
+    CreateRopeStyleSelectionPreview(ClientId);
+    SendImmediateBroadcast(ClientId);
+}
+
+void CGameControllerBuilder::CreateRopeStyleSelectionPreview(int ClientId)
+{
+    CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
+    if(!pPlayer || !pPlayer->GetCharacter())
+        return;
+
+    ClearPlayerPreviewEntities(ClientId);
+
+    const vec2 PlayerPos = m_aPlayerLockedPosition[ClientId];
+    const float Radius = 180.0f;
+    const float StartAngle = -120.0f;
+    for(int Style = 0; Style < NUM_ROPESTYLES; Style++)
+    {
+        const float Angle = (StartAngle + Style * 30.0f) * pi / 180.0f;
+        const vec2 SelectorPos = PlayerPos + vec2(cos(Angle) * Radius, sin(Angle) * Radius);
+        CRopeStyleSelector *pSelector = new CRopeStyleSelector(&GameServer()->m_World, SelectorPos, ClientId, Style);
+        m_vpPlayerPreviewEntities[ClientId].push_back(pSelector);
+    }
+}
+
+void CGameControllerBuilder::OnRopeStyleSelected(int ClientId, int Style)
+{
+    if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+        return;
+    if(Style < 0 || Style >= NUM_ROPESTYLES)
+        Style = ROPESTYLE_FREEZE;
+
+    m_aPlayerRopeStyle[ClientId] = Style;
+    m_aPlayerSelectionExitTick[ClientId] = Server()->Tick();
+    ExitSelectionMode(ClientId);
+    m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = true;
+}
+
 void CGameControllerBuilder::OnBlockTypeSelected(int ClientId, int BlockType)    
 {    
     if(ClientId < 0 || ClientId >= MAX_CLIENTS)    
@@ -1622,6 +1685,27 @@ const char* CGameControllerBuilder::GetBlockTypeDescription(int BlockType)
     return "未知方块类型";  
 }
 
+const char *CGameControllerBuilder::GetRopeStyleName(int Style) const
+{
+    if(Style == ROPESTYLE_DOOR)
+        return "门";
+    if(Style == ROPESTYLE_SHOTGUN)
+        return "SHOTGUN激光";
+    return "雪花";
+}
+
+int CGameControllerBuilder::GetRopeLaserType(int ClientId) const
+{
+    int Style = ROPESTYLE_FREEZE;
+    if(ClientId >= 0 && ClientId < MAX_CLIENTS)
+        Style = m_aPlayerRopeStyle[ClientId];
+    if(Style == ROPESTYLE_DOOR)
+        return LASERTYPE_DOOR;
+    if(Style == ROPESTYLE_SHOTGUN)
+        return LASERTYPE_SHOTGUN;
+    return LASERTYPE_FREEZE;
+}
+
 void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)  
 {  
     CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];  
@@ -1645,6 +1729,20 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
         	char aSpeedBuf[64];
         	str_format(aSpeedBuf, sizeof(aSpeedBuf), "选择速度: %d/255  滚轮调节 左键确认", m_aPlayerPendingForce[ClientId]);
         	GameServer()->SendBroadcast(aSpeedBuf, ClientId);
+        }
+        else if(iStage == SELECTSTAGE_ROPE_STYLE)
+        {
+            if(IsPlayerHoveringRopeStyleSelector(ClientId))
+            {
+                const int HoveredStyle = GetHoveredRopeStyle(ClientId);
+                char aBuf[96];
+                str_format(aBuf, sizeof(aBuf), "绳索外观:%s", GetRopeStyleName(HoveredStyle));
+                GameServer()->SendBroadcast(aBuf, ClientId);
+            }
+            else
+            {
+                GameServer()->SendBroadcast("绳索外观:左键选择 雪花 / 门 / SHOTGUN激光", ClientId);
+            }
         }
 	        else if(IsInSelectionMode(ClientId))
             // 检查鼠标是否悬停在方块选择器上  
@@ -1677,7 +1775,8 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
             char aTarget[32] = "无目标";
             GetRopeAimTarget(ClientId, nullptr, aTarget, sizeof(aTarget));
             char aBuf[256];
-            str_format(aBuf, sizeof(aBuf), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n绳索工具:向[%s]发射绳索%s端", aTarget, m_aPlayerHasRopeAnchor[ClientId] ? "B" : "A");
+            str_format(aBuf, sizeof(aBuf), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n绳索工具:向[%s]发射绳索%s端 | 外观:%s F3切换",
+                aTarget, m_aPlayerHasRopeAnchor[ClientId] ? "B" : "A", GetRopeStyleName(m_aPlayerRopeStyle[ClientId]));
             GameServer()->SendBroadcast(aBuf, ClientId);
         }
         else if(IsInDemolishMode(ClientId))  
@@ -1715,6 +1814,27 @@ int CGameControllerBuilder::GetHoveredBlockType(int ClientId)
 		}
 	}
 	return -1;
+}
+
+int CGameControllerBuilder::GetHoveredRopeStyle(int ClientId)
+{
+	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
+		return -1;
+
+	for(CPreviewableEntity *pEntity : m_vpPlayerPreviewEntities[ClientId])
+	{
+		if(!pEntity || pEntity->IsMarkedForDestroy())
+			continue;
+		CRopeStyleSelector *pSelector = dynamic_cast<CRopeStyleSelector *>(pEntity);
+		if(pSelector && pSelector->IsHovered())
+			return pSelector->GetStyle();
+	}
+	return -1;
+}
+
+bool CGameControllerBuilder::IsPlayerHoveringRopeStyleSelector(int ClientId)
+{
+	return GetHoveredRopeStyle(ClientId) >= 0;
 }
 
 bool CGameControllerBuilder::IsPlayerHoveringBlockSelector(int ClientId)
