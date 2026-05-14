@@ -184,6 +184,6 @@ void CBuilderRope::Snap(int SnappingClient)
 		pProj->m_VelX = 0;
 		pProj->m_VelY = 0;
 		pProj->m_StartTick = Server()->Tick();
-		pProj->m_Type = WEAPON_HAMMER;
+		pProj->m_Type = WEAPON_SHOTGUN;
 	}
 }
