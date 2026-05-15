@@ -1241,6 +1241,7 @@ bool CGameControllerBuilder::OnBuilderWinchPlaced(int ClientId, vec2 Pos, CBuild
 	auto &vpEntities = m_vpPlayerPreviewEntities[ClientId];
 	vpEntities.erase(std::remove(vpEntities.begin(), vpEntities.end(), pWinch), vpEntities.end());
 	m_aPlayerLastPlacePos[ClientId] = Pos;
+	m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = true;
 
 	GameServer()->CreateHammerHit(Pos);
 	GameServer()->SendChatTarget(ClientId, "已放置铰轮");
