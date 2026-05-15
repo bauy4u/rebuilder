@@ -88,8 +88,21 @@ void CBuilderWinch::AttachToPhysicalBlock(CPhysicalBlock *pBlock)
 {
 	if(!pBlock || pBlock->IsMarkedForDestroy())
 		return;
+
+	// Keep the winch at its current world position when the static block group
+	// turns physical. The old order assigned m_pAttachedBlock first, so
+	// GetAttachPos() immediately used the default local anchor (0,0), which
+	// snapped the winch into the physical body's centre.
+	const vec2 WorldPos = GetAttachPos();
+	m_LocalPos = pBlock->WorldToLocalAnchor(WorldPos);
 	m_pAttachedBlock = pBlock;
-	m_LocalPos = pBlock->WorldToLocalAnchor(GetAttachPos());
+	m_Pos = WorldPos;
+}
+
+void CBuilderWinch::ApplyRopeForce(vec2 Force)
+{
+	if(m_pAttachedBlock && !m_pAttachedBlock->IsMarkedForDestroy())
+		m_pAttachedBlock->ApplyRopeForce(m_LocalPos, Force);
 }
 
 bool CBuilderWinch::CanBindRope() const
