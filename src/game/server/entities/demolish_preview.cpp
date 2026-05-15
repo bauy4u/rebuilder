@@ -1,6 +1,7 @@
 #include "demolish_preview.h"  
 #include "character.h" 
-#include "builder_block.h"  
+#include "builder_block.h"
+#include "builder_winch.h"
 #include <game/server/gamecontext.h>  
 #include <game/server/player.h>  
 #include <game/server/gamemodes/builder.h>  
@@ -8,7 +9,8 @@
   
 CDemolishPreview::CDemolishPreview(CGameWorld *pGameWorld, vec2 Pos, int OwnerId) :  
     CPreviewableEntity(pGameWorld, CGameWorld::ENTTYPE_LASER, Pos, OwnerId, vec2(32, 32)),  
-    m_pTargetBlock(nullptr)  
+    m_pTargetBlock(nullptr),
+    m_pTargetWinch(nullptr)
 {  
     // 设置拆除预览颜色为红色  
     SetPreviewColor(0xFF0000);  
@@ -33,12 +35,27 @@ bool CDemolishPreview::CanPlaceAt(vec2 Pos)
     if(GameLayerClipped(GridPos))  
         return false;  
       
-    // 查找该位置是否有已放置的方块  
+    m_pTargetBlock = nullptr;
+    m_pTargetWinch = nullptr;
+
+    // 查找该位置是否有已放置的普通方块  
     CBuilderBlock* pBlock = FindBlockAtPosition(GridPos);  
-    m_pTargetBlock = pBlock;  
+    if(pBlock)
+    {
+        m_pTargetBlock = pBlock;
+        return true;
+    }
+
+    // 铰轮不是 CBuilderBlock，不在方块网格里；拆除预览要单独找它。
+    CBuilderWinch *pWinch = FindWinchAtPosition(GridPos);
+    if(pWinch)
+    {
+        m_pTargetWinch = pWinch;
+        return true;
+    }
       
-    // 只有在有方块的位置才能显示拆除预览  
-    return pBlock != nullptr;  
+    // 只有在有可拆实体的位置才能显示拆除预览  
+    return false;  
 }  
   
 void CDemolishPreview::OnPreviewUpdate(vec2 MousePos)  
@@ -63,6 +80,22 @@ void CDemolishPreview::OnPlaced()
     if(!CanPlaceAt(m_Pos))      
         return;    
   
+    if(m_pTargetWinch && m_pTargetWinch->IsPlaced())
+    {
+        CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
+        if(pController && !pController->IsBlockVisibleTo(m_pTargetWinch->GetOwnerId(), m_OwnerId))
+            return;
+
+        vec2 WinchPos = m_pTargetWinch->GetAttachPos();
+        m_pTargetWinch->Reset();
+        GameServer()->CreateHammerHit(WinchPos);
+        m_pTargetWinch = nullptr;
+
+        if(pController)
+            pController->OnBuilderBlockDemolished(m_OwnerId, WinchPos);
+        return;
+    }
+
     if(m_pTargetBlock && m_pTargetBlock->IsPlaced())    
     {
         // 队伍隔离：不能拆除其他队伍方块
@@ -110,6 +143,23 @@ CBuilderBlock* CDemolishPreview::FindBlockAtPosition(vec2 Pos)
         }
     }
 
+    return nullptr;
+}
+
+CBuilderWinch* CDemolishPreview::FindWinchAtPosition(vec2 Pos)
+{
+    CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
+    for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+        pEnt; pEnt = pEnt->TypeNext())
+    {
+        CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
+        if(!pWinch || pWinch->IsMarkedForDestroy() || !pWinch->IsPlaced())
+            continue;
+        if(pController && !pController->IsBlockVisibleTo(pWinch->GetOwnerId(), m_OwnerId))
+            continue;
+        if(distance(pWinch->GetAttachPos(), Pos) < 24.0f)
+            return pWinch;
+    }
     return nullptr;
 }  
   
