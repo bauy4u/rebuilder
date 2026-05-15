@@ -38,12 +38,15 @@ class CBuilderRope : public CEntity
 	SBuilderRopeAnchor m_AnchorA;
 	SBuilderRopeAnchor m_AnchorB;
 	float m_RestLength;
+	float m_BaseLength;
+	float m_LengthControl;
 	std::vector<int> m_vPointIds;
 
 	bool GetAnchorPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos) const;
 	bool IsVisibleTo(int SnappingClient);
 	void EnsurePointIds(int Count);
 	void ApplyElasticForces(vec2 PosA, vec2 PosB);
+	void SetLengthFromControl(float Control);
 	std::vector<vec2> BuildVisualPoints(vec2 PosA, vec2 PosB) const;
 
 public:
@@ -55,7 +58,9 @@ public:
 	void Snap(int SnappingClient) override;
 	int GetOwnerId() const override { return m_OwnerId; }
 	bool IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit = nullptr) const;
-	float GetRestLength() const { return m_RestLength; }
+	float GetRestLength() const { return m_LengthControl; }
+	float GetActualRestLength() const { return m_RestLength; }
+	float GetBaseLength() const { return m_BaseLength; }
 	void SetRestLength(float Length);
 	void OnWinchDestroyed(CBuilderWinch *pWinch);
 
