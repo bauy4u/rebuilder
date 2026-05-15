@@ -43,14 +43,18 @@ CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRo
 	m_OwnerId(OwnerId),
 	m_AnchorA(AnchorA),
 	m_AnchorB(AnchorB),
-	m_RestLength(32.0f)
+	m_RestLength(32.0f),
+	m_BaseLength(32.0f),
+	m_LengthControl((32.0f + 960.0f) * 0.5f)
 {
 	vec2 PosA;
 	vec2 PosB;
 	if(GetAnchorPos(m_AnchorA, &PosA) && GetAnchorPos(m_AnchorB, &PosB))
 	{
 		m_Pos = (PosA + PosB) * 0.5f;
-		m_RestLength = maximum(distance(PosA, PosB), 32.0f);
+		m_BaseLength = maximum(distance(PosA, PosB), 32.0f);
+		m_LengthControl = (32.0f + 960.0f) * 0.5f;
+		SetLengthFromControl(m_LengthControl);
 	}
 	GameWorld()->InsertEntity(this);
 	if(m_AnchorA.m_Type == ERopeAnchorType::WINCH && m_AnchorA.m_pWinch)
@@ -149,22 +153,32 @@ void CBuilderRope::ApplyElasticForces(vec2 PosA, vec2 PosB)
 	if(Stretch <= 0.0f)
 		return;
 	const vec2 Dir = Delta / Len;
-	const float Pull = std::clamp(Stretch * 0.012f, 0.0f, 3.2f);
-	if(Stretch > maximum(320.0f, m_RestLength * 0.85f))
-	{
-		m_MarkedForDestroy = true;
-		return;
-	}
+	const float Pull = std::clamp(Stretch * 0.018f, 0.0f, 6.0f);
 
+	// Do not auto-break under normal winch operation. A shortened winch rope
+	// should pull physical blocks together instead of deleting itself when the
+	// current distance is far above the newly selected rest length.
 	if(m_AnchorA.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && m_AnchorA.m_pBlock && !m_AnchorA.m_pBlock->IsMarkedForDestroy())
 		m_AnchorA.m_pBlock->ApplyRopeForce(m_AnchorA.m_LocalPos, Dir * Pull);
 	if(m_AnchorB.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && m_AnchorB.m_pBlock && !m_AnchorB.m_pBlock->IsMarkedForDestroy())
 		m_AnchorB.m_pBlock->ApplyRopeForce(m_AnchorB.m_LocalPos, -Dir * Pull);
+	if(m_AnchorA.m_Type == ERopeAnchorType::WINCH && m_AnchorA.m_pWinch && !m_AnchorA.m_pWinch->IsMarkedForDestroy())
+		m_AnchorA.m_pWinch->ApplyRopeForce(Dir * Pull);
+	if(m_AnchorB.m_Type == ERopeAnchorType::WINCH && m_AnchorB.m_pWinch && !m_AnchorB.m_pWinch->IsMarkedForDestroy())
+		m_AnchorB.m_pWinch->ApplyRopeForce(-Dir * Pull);
+}
+
+void CBuilderRope::SetLengthFromControl(float Control)
+{
+	m_LengthControl = std::clamp(Control, 32.0f, 960.0f);
+	const float T = (m_LengthControl - 32.0f) / (960.0f - 32.0f);
+	const float Scale = maximum(0.05f, T * 2.0f);
+	m_RestLength = std::clamp(m_BaseLength * Scale, 4.0f, maximum(64.0f, m_BaseLength * 2.0f));
 }
 
 void CBuilderRope::SetRestLength(float Length)
 {
-	m_RestLength = std::clamp(Length, 32.0f, 960.0f);
+	SetLengthFromControl(Length);
 }
 
 void CBuilderRope::OnWinchDestroyed(CBuilderWinch *pWinch)
@@ -183,24 +197,22 @@ std::vector<vec2> CBuilderRope::BuildVisualPoints(vec2 PosA, vec2 PosB) const
 	if(Len < 1.0f)
 		return vPoints;
 
-	const float Spacing = 32.0f;
-	const int MaxPoints = 48;
+	static constexpr int MaxPoints = 24;
 	const vec2 Delta = PosB - PosA;
 	const vec2 Dir = Delta / Len;
 	const float Slack = maximum(0.0f, m_RestLength - Len);
 	const float Sag = minimum(48.0f, Slack * 0.22f + 4.0f);
+	const int PointCount = std::clamp((int)(Len / 48.0f) + 2, 2, MaxPoints);
 
-	vPoints.reserve(std::min(MaxPoints, (int)(Len / Spacing) + 2));
-	for(float Along = 0.0f; Along < Len - 12.0f && (int)vPoints.size() < MaxPoints - 1; Along += Spacing)
+	vPoints.reserve(PointCount);
+	for(int i = 0; i < PointCount; i++)
 	{
-		const float t = Along / Len;
-		vec2 Pos = PosA + Dir * Along;
+		const float t = PointCount == 1 ? 0.0f : (float)i / (float)(PointCount - 1);
+		vec2 Pos = PosA + Dir * (Len * t);
 		if(Slack > 0.0f)
 			Pos.y += sinf(t * pi) * Sag;
 		vPoints.push_back(Pos);
 	}
-	if((int)vPoints.size() < MaxPoints)
-		vPoints.push_back(PosB);
 	return vPoints;
 }
 
