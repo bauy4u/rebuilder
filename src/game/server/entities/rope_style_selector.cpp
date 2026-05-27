@@ -14,7 +14,7 @@ CRopeStyleSelector::CRopeStyleSelector(CGameWorld *pGameWorld, vec2 Pos, int Own
 	m_Style(Style)
 {
 	if(m_Style < 0 || m_Style >= NUM_ROPESTYLES)
-		m_Style = ROPESTYLE_FREEZE;
+		m_Style = ROPETOOLMODE_ROPE;
 	SetShowToAllClients(false);
 	SetPreviewColor(GetColor());
 	m_ProximityRadius = 28.0f;
@@ -28,18 +28,12 @@ CRopeStyleSelector::~CRopeStyleSelector()
 
 int CRopeStyleSelector::GetLaserType() const
 {
-	if(m_Style == ROPESTYLE_DOOR)
-		return LASERTYPE_DOOR;
-	if(m_Style == ROPESTYLE_SHOTGUN)
-		return LASERTYPE_SHOTGUN;
 	return LASERTYPE_FREEZE;
 }
 
 int CRopeStyleSelector::GetColor() const
 {
-	if(m_Style == ROPESTYLE_DOOR)
-		return 0x8B6A3A;
-	if(m_Style == ROPESTYLE_SHOTGUN)
+	if(m_Style == ROPETOOLMODE_WIRE)
 		return 0x00FFFF;
 	return 0xBFE9FF;
 }

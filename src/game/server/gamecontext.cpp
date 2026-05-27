@@ -2154,6 +2154,11 @@ void CGameContext::OnMessage(int MsgId, CUnpacker *pUnpacker, int ClientId)
 				if(IsBuilderMode)
 				{
 					CGameControllerBuilder *pBuilderController = (CGameControllerBuilder*)m_pController;
+					if(pVoteMsg->m_Vote == -1)
+					{
+						pBuilderController->HandleF4Input(ClientId);
+						return; // 直接返回，不继续处理投票
+					}
 
 					dbg_msg("vote", "Builder mode detected, vote value: %d, build mode: %s",
 							pVoteMsg->m_Vote, pBuilderController->IsInBuildMode(ClientId) ? "Yes" : "No");

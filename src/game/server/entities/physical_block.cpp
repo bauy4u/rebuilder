@@ -1,6 +1,9 @@
 #include "physical_block.h"
 
 #include "builder_block.h"
+#include "builder_hinge.h"
+#include "builder_seat.h"
+#include "builder_wheel.h"
 #include "character.h"
 #include "flowing_freeze.h"
 
@@ -8,6 +11,7 @@
 #include <box2d/box2d.h>
 #include <cstdint>
 #include <cmath>
+#include <engine/shared/config.h>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,6 +27,55 @@ static vec2 RotateVector(vec2 Local, float Angle);
 static vec2 ClosestPointOnSegment(vec2 Point, vec2 A, vec2 B, float *pT = nullptr);
 static bool IntersectSegments(vec2 A, vec2 B, vec2 C, vec2 D, float *pT);
 static constexpr float PHYSICAL_BLOCK_FIXTURE_SKIN = 0.04f;
+
+static bool ShouldRunBuilderPhysicsTick(int Tick, int TickSpeed)
+{
+	const int Tps = std::clamp(g_Config.m_SvBuilderPhysicsTps, 1, maximum(TickSpeed, 1));
+	if(Tps >= TickSpeed)
+		return true;
+	const int PrevBucket = ((Tick - 1) * Tps) / TickSpeed;
+	const int CurBucket = (Tick * Tps) / TickSpeed;
+	return CurBucket != PrevBucket;
+}
+
+static float BuilderPhysicsStepScale(int TickSpeed)
+{
+	const int Tps = std::clamp(g_Config.m_SvBuilderPhysicsTps, 1, maximum(TickSpeed, 1));
+	return Tps >= TickSpeed ? 1.0f : minimum((float)TickSpeed / (float)Tps, 2.0f);
+}
+
+static bool IsFiniteVec(vec2 Value)
+{
+	return std::isfinite(Value.x) && std::isfinite(Value.y);
+}
+
+static vec2 ClampVectorLength(vec2 Value, float MaxLength)
+{
+	const float Len = length(Value);
+	if(!std::isfinite(Len) || Len <= MaxLength || Len <= 0.0001f)
+		return Value;
+	return Value * (MaxLength / Len);
+}
+
+static vec2 WheelSuspensionAxisFromLocalAnchor(const std::vector<vec2> &vLocalCells, vec2 LocalAnchor)
+{
+	vec2 Delta = LocalAnchor;
+	float BestDistSq = std::numeric_limits<float>::max();
+	for(vec2 Cell : vLocalCells)
+	{
+		const float DistSq = length_squared(LocalAnchor - Cell);
+		if(DistSq < BestDistSq)
+		{
+			BestDistSq = DistSq;
+			Delta = LocalAnchor - Cell;
+		}
+	}
+	if(length_squared(Delta) <= 0.0001f)
+		return vec2(0.0f, 1.0f);
+	if(absolute(Delta.x) > absolute(Delta.y))
+		return vec2(Delta.x > 0.0f ? 1.0f : -1.0f, 0.0f);
+	return vec2(0.0f, Delta.y > 0.0f ? 1.0f : -1.0f);
+}
 
 CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int BlockType) :
 	CPhysicalBlock(pGameWorld, Pos, OwnerId, BlockType, std::vector<vec2>{vec2(0.0f, 0.0f)})
@@ -43,7 +96,9 @@ CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, in
 	m_Grounded(false),
 	m_BlockedLeft(false),
 	m_BlockedRight(false),
-	m_BlockedUp(false)
+	m_BlockedUp(false),
+	m_LastThrusterImpulseTick(-1),
+	m_ThrusterImpulsesThisTick(0)
 {
 	InitializeShape(vLocalCells);
 	m_PrevPos = m_Pos;
@@ -105,6 +160,31 @@ vec2 CPhysicalBlock::LocalAnchorToWorld(vec2 Local) const
 void CPhysicalBlock::ApplyRopeForce(vec2 LocalAnchor, vec2 Force)
 {
 	ApplyImpulse(Force, LocalAnchorToWorld(LocalAnchor));
+}
+
+void CPhysicalBlock::ApplyThrusterForce(vec2 LocalAnchor, vec2 Direction, float ForceScale)
+{
+	if(ForceScale <= 0.0f || length_squared(Direction) <= 0.0001f)
+		return;
+	if(m_LastThrusterImpulseTick != Server()->Tick())
+	{
+		m_LastThrusterImpulseTick = Server()->Tick();
+		m_ThrusterImpulsesThisTick = 0;
+	}
+	const int MaxImpulses = std::clamp(g_Config.m_SvBuilderMaxThrusterImpulsesPerTick, 1, 32);
+	if(m_ThrusterImpulsesThisTick >= MaxImpulses)
+		return;
+	m_ThrusterImpulsesThisTick++;
+	Direction = normalize(Direction);
+	const float TargetSpeed = 24.0f * ForceScale;
+	const float CurrentSpeed = dot(Direction, m_Vel);
+	const float SpeedLeft = TargetSpeed - CurrentSpeed;
+	if(SpeedLeft <= 0.0f)
+		return;
+	const float BaseImpulse = 0.34f * ForceScale;
+	const float StartupBoost = absolute(CurrentSpeed) < 2.0f ? 0.12f * ForceScale : 0.0f;
+	const float Impulse = minimum(BaseImpulse + StartupBoost, SpeedLeft);
+	ApplyImpulse(Direction * Impulse, LocalAnchorToWorld(LocalAnchor));
 }
 
 void CPhysicalBlock::InitializeShape(const std::vector<vec2> &vLocalCells)
@@ -277,6 +357,10 @@ bool CPhysicalBlock::SolidOrStaticAt(vec2 Pos)
 		return false;
 	CBuilderBlock *pBlock = pController->GetBlockAtGrid((int)floor(Pos.x / 32.0f), (int)floor(Pos.y / 32.0f));
 	if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
+		return false;
+	CBuilderHinge *pHinge = pController->GetHingeAtGrid((int)floor(Pos.x / 32.0f), (int)floor(Pos.y / 32.0f));
+	if(pHinge && !pHinge->IsMarkedForDestroy() && pHinge->HasStaticAnchor() &&
+		(pHinge->GetBaseBlock() == pBlock || pHinge->GetOverlayBlock() == pBlock))
 		return false;
 	const int VisibilityClient = m_OwnerId >= 0 && m_OwnerId < MAX_CLIENTS ? m_OwnerId : SERVER_DEMO_CLIENT;
 	return pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient);
@@ -617,6 +701,11 @@ bool CPhysicalBlock::ResolveCharacterOutlineContacts(vec2 PrevCharPos, vec2 *pCh
 
 void CPhysicalBlock::Tick()
 {
+	if(!IsFiniteVec(m_Pos) || !IsFiniteVec(m_Vel) || !std::isfinite(m_Angle) || !std::isfinite(m_AngularVel))
+	{
+		Reset();
+		return;
+	}
 	m_PrevPos = m_Pos;
 	m_PrevAngle = m_Angle;
 
@@ -639,6 +728,8 @@ void CPhysicalBlock::Tick()
 
 void CPhysicalBlock::TickDeferred()
 {
+	if(!ShouldRunBuilderPhysicsTick(Server()->Tick(), Server()->TickSpeed()))
+		return;
 	ResolvePhysicalBlockCollisions();
 	ResolvePhysicalBlockHooks();
 }
@@ -925,6 +1016,9 @@ bool CPhysicalBlock::TestObb(vec2 OtherPos, vec2 OtherSize, float OtherAngle, ve
 
 void CPhysicalBlock::ApplyImpulse(vec2 Impulse, vec2 ContactPoint)
 {
+	if(!IsFiniteVec(Impulse) || !IsFiniteVec(ContactPoint))
+		return;
+	Impulse = ClampVectorLength(Impulse, 48.0f);
 	m_Vel += Impulse;
 	const float InvInertia = 12.0f / (m_Size.x * m_Size.x + m_Size.y * m_Size.y);
 	m_AngularVel += Cross(ContactPoint - m_Pos, Impulse) * InvInertia * 0.35f;
@@ -1073,9 +1167,11 @@ void CPhysicalBlock::ApplyFlowingFreezeForces()
 			return true;
 		}
 
-		const vec2 Pos(Gx * 32.0f + 16.0f, Gy * 32.0f + 16.0f);
-		const int Tile = Collision()->GetCollisionAt(Pos.x, Pos.y);
-		if(Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE)
+		const int MapIndex = Collision()->GetPureMapIndex(Gx * 32.0f + 16.0f, Gy * 32.0f + 16.0f);
+		const int GameTile = Collision()->GetTileIndex(MapIndex);
+		const int FrontTile = Collision()->GetFrontTileIndex(MapIndex);
+		if(GameTile == TILE_FREEZE || GameTile == TILE_DFREEZE || GameTile == TILE_LFREEZE ||
+			FrontTile == TILE_FREEZE || FrontTile == TILE_DFREEZE || FrontTile == TILE_LFREEZE)
 		{
 			if(pFlowDir)
 				*pFlowDir = vec2(0.0f, 0.0f);
@@ -1315,6 +1411,10 @@ void CPhysicalBlock::ResolveStaticBuilderCollisions()
 			CBuilderBlock *pBlock = pController->GetBlockAtGrid(gx, gy);
 			if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
 				continue;
+			CBuilderHinge *pHinge = pController->GetHingeAtGrid(gx, gy);
+			if(pHinge && !pHinge->IsMarkedForDestroy() && pHinge->HasStaticAnchor() &&
+				(pHinge->GetBaseBlock() == pBlock || pHinge->GetOverlayBlock() == pBlock))
+				continue;
 			const int VisibilityClient = m_OwnerId >= 0 && m_OwnerId < MAX_CLIENTS ? m_OwnerId : SERVER_DEMO_CLIENT;
 			if(!pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient))
 				continue;
@@ -1328,6 +1428,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	static int s_LastBox2DSolveTick = -1;
 	if(s_LastBox2DSolveTick == Server()->Tick())
 		return;
+	if(!ShouldRunBuilderPhysicsTick(Server()->Tick(), Server()->TickSpeed()))
+		return;
 	s_LastBox2DSolveTick = Server()->Tick();
 
 	struct SBlockBody
@@ -1336,6 +1438,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		b2Body *m_pBody;
 		bool m_HasStaticSupportContact;
 		bool m_HasStaticSideContact;
+		vec2 m_StartPos;
+		float m_StartAngle;
 	};
 	struct SCharacterBody
 	{
@@ -1371,13 +1475,29 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		b2Body *m_pBody;
 		int m_LastUsedTick;
 	};
+	struct SHingeJointCacheEntry
+	{
+		b2RevoluteJoint *m_pJoint;
+		CPhysicalBlock *m_pBlockA;
+		CPhysicalBlock *m_pBlockB;
+		bool m_StaticAnchor;
+	};
+	struct SWheelJointCacheEntry
+	{
+		b2Body *m_pBody;
+		b2WheelJoint *m_pJoint;
+		CPhysicalBlock *m_pBlock;
+	};
 	struct SPersistentBox2DState
 	{
 		std::unique_ptr<b2World> m_pWorld;
 		CCollision *m_pCollision = nullptr;
+		b2Body *m_pGroundBody = nullptr;
 		std::unordered_map<CPhysicalBlock *, b2Body *> m_BlockBodies;
 		std::unordered_map<SStaticRunKey, SStaticBodyCacheEntry, SStaticRunKeyHash> m_MapStaticBodiesByRun;
 		std::unordered_map<SStaticRunKey, SStaticBodyCacheEntry, SStaticRunKeyHash> m_BuilderStaticBodiesByRun;
+		std::unordered_map<CBuilderHinge *, SHingeJointCacheEntry> m_HingeJoints;
+		std::unordered_map<CBuilderWheel *, SWheelJointCacheEntry> m_WheelJoints;
 	};
 
 	std::vector<SBlockBody> vBodies;
@@ -1388,7 +1508,12 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
 		if(!pBlock || pBlock->IsMarkedForDestroy())
 			continue;
-		vBodies.push_back({pBlock, nullptr, false, false});
+		if(!IsFiniteVec(pBlock->m_Pos) || !IsFiniteVec(pBlock->m_Vel) || !std::isfinite(pBlock->m_Angle) || !std::isfinite(pBlock->m_AngularVel))
+		{
+			pBlock->Reset();
+			continue;
+		}
+		vBodies.push_back({pBlock, nullptr, false, false, pBlock->m_Pos, pBlock->m_Angle});
 	}
 
 	static constexpr float PhysScale = 32.0f;
@@ -1397,18 +1522,35 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	static constexpr uint16_t Box2DCategoryStatic = 0x0002;
 	static constexpr uint16_t Box2DCategoryCharacter = 0x0004;
 	static constexpr uint16_t Box2DCategoryBlockCharacter = 0x0008;
+	static constexpr uint16_t Box2DCategoryWheel = 0x0010;
 	static SPersistentBox2DState s_Box2D;
 
 	if(vBodies.empty())
 	{
 		if(s_Box2D.m_pWorld)
 		{
+			for(auto &Entry : s_Box2D.m_HingeJoints)
+				s_Box2D.m_pWorld->DestroyJoint(Entry.second.m_pJoint);
+			s_Box2D.m_HingeJoints.clear();
+			for(auto &Entry : s_Box2D.m_WheelJoints)
+			{
+				if(Entry.second.m_pJoint)
+					s_Box2D.m_pWorld->DestroyJoint(Entry.second.m_pJoint);
+				if(Entry.second.m_pBody)
+					s_Box2D.m_pWorld->DestroyBody(Entry.second.m_pBody);
+			}
+			s_Box2D.m_WheelJoints.clear();
 			for(auto &Entry : s_Box2D.m_BlockBodies)
 				s_Box2D.m_pWorld->DestroyBody(Entry.second);
 			s_Box2D.m_BlockBodies.clear();
 			for(auto &Entry : s_Box2D.m_BuilderStaticBodiesByRun)
 				s_Box2D.m_pWorld->DestroyBody(Entry.second.m_pBody);
 			s_Box2D.m_BuilderStaticBodiesByRun.clear();
+			if(s_Box2D.m_pGroundBody)
+			{
+				s_Box2D.m_pWorld->DestroyBody(s_Box2D.m_pGroundBody);
+				s_Box2D.m_pGroundBody = nullptr;
+			}
 		}
 		return;
 	}
@@ -1422,6 +1564,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		s_Box2D.m_pWorld->SetWarmStarting(true);
 		s_Box2D.m_pWorld->SetContinuousPhysics(true);
 		s_Box2D.m_pCollision = Collision();
+		b2BodyDef GroundBodyDef;
+		s_Box2D.m_pGroundBody = s_Box2D.m_pWorld->CreateBody(&GroundBodyDef);
 	}
 
 	b2World &World = *s_Box2D.m_pWorld;
@@ -1462,7 +1606,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		FixtureDef.friction = 0.58f;
 		FixtureDef.restitution = 0.0f;
 		FixtureDef.filter.categoryBits = Box2DCategoryStatic;
-		FixtureDef.filter.maskBits = Box2DCategoryBlockSolver;
+		FixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryWheel | Box2DCategoryCharacter;
 		pBody->CreateFixture(&FixtureDef);
 		return pBody;
 	};
@@ -1584,7 +1728,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 				FixtureDef.friction = 0.52f;
 				FixtureDef.restitution = 0.0f;
 				FixtureDef.filter.categoryBits = Box2DCategoryBlockSolver;
-				FixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryStatic;
+				FixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryStatic | Box2DCategoryWheel;
 				pBody->CreateFixture(&FixtureDef);
 
 				b2PolygonShape CharacterShape;
@@ -1607,6 +1751,27 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			i = RowEnd;
 		}
 
+		for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+			pEnt; pEnt = pEnt->TypeNext())
+		{
+			CBuilderSeat *pSeat = dynamic_cast<CBuilderSeat *>(pEnt);
+			if(!pSeat || pSeat->IsMarkedForDestroy() || !pSeat->IsPlaced() || pSeat->GetAttachedPhysicalBlock() != pBlock)
+				continue;
+
+			const vec2 SeatLocal = pSeat->GetLocalAnchor();
+			b2PolygonShape SeatShape;
+			SeatShape.SetAsBox(0.46f, 0.46f, b2Vec2(SeatLocal.x * InvPhysScale, SeatLocal.y * InvPhysScale), 0.0f);
+
+			b2FixtureDef SeatFixtureDef;
+			SeatFixtureDef.shape = &SeatShape;
+			SeatFixtureDef.density = pBlock->GetPhysicsDensity() * 0.35f;
+			SeatFixtureDef.friction = 0.45f;
+			SeatFixtureDef.restitution = 0.0f;
+			SeatFixtureDef.filter.categoryBits = Box2DCategoryBlockSolver;
+			SeatFixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryStatic | Box2DCategoryWheel;
+			pBody->CreateFixture(&SeatFixtureDef);
+		}
+
 		return pBody;
 	};
 
@@ -1614,6 +1779,62 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	ActiveBlocks.reserve(vBodies.size());
 	for(const SBlockBody &BodyData : vBodies)
 		ActiveBlocks.insert(BodyData.m_pBlock);
+
+	std::unordered_set<CBuilderWheel *> ActiveWheels;
+	ActiveWheels.reserve(32);
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CBuilderWheel *pWheel = dynamic_cast<CBuilderWheel *>(pEnt);
+		if(!pWheel || pWheel->IsMarkedForDestroy() || !pWheel->IsPlaced())
+			continue;
+		CPhysicalBlock *pAttachedBlock = pWheel->GetAttachedPhysicalBlock();
+		if(!pAttachedBlock || ActiveBlocks.find(pAttachedBlock) == ActiveBlocks.end())
+			continue;
+		ActiveWheels.insert(pWheel);
+	}
+
+	for(auto It = s_Box2D.m_HingeJoints.begin(); It != s_Box2D.m_HingeJoints.end();)
+	{
+		CBuilderHinge *pHinge = It->first;
+		CPhysicalBlock *pBlockA = pHinge && !pHinge->IsMarkedForDestroy() ? pHinge->GetBlockA() : nullptr;
+		CPhysicalBlock *pBlockB = pHinge && !pHinge->IsMarkedForDestroy() ? pHinge->GetBlockB() : nullptr;
+		const bool StaticAnchor = pHinge && pHinge->HasStaticAnchor();
+		CPhysicalBlock *pJointBlockA = pBlockA ? pBlockA : pBlockB;
+		CPhysicalBlock *pJointBlockB = StaticAnchor ? nullptr : pBlockB;
+		const bool Valid = pHinge && !pHinge->IsMarkedForDestroy() && pHinge->IsReadyForJoint() &&
+			pJointBlockA && ActiveBlocks.find(pJointBlockA) != ActiveBlocks.end() &&
+			(StaticAnchor || (pJointBlockB && ActiveBlocks.find(pJointBlockB) != ActiveBlocks.end())) &&
+			It->second.m_pBlockA == pJointBlockA &&
+			It->second.m_pBlockB == pJointBlockB &&
+			It->second.m_StaticAnchor == StaticAnchor;
+		if(Valid)
+		{
+			++It;
+			continue;
+		}
+		World.DestroyJoint(It->second.m_pJoint);
+		It = s_Box2D.m_HingeJoints.erase(It);
+	}
+
+	for(auto It = s_Box2D.m_WheelJoints.begin(); It != s_Box2D.m_WheelJoints.end();)
+	{
+		CBuilderWheel *pWheel = It->first;
+		CPhysicalBlock *pAttachedBlock = pWheel && !pWheel->IsMarkedForDestroy() ? pWheel->GetAttachedPhysicalBlock() : nullptr;
+		const bool Valid = pWheel && ActiveWheels.find(pWheel) != ActiveWheels.end() &&
+			pAttachedBlock && ActiveBlocks.find(pAttachedBlock) != ActiveBlocks.end() &&
+			It->second.m_pBlock == pAttachedBlock;
+		if(Valid)
+		{
+			++It;
+			continue;
+		}
+		if(It->second.m_pJoint)
+			World.DestroyJoint(It->second.m_pJoint);
+		if(It->second.m_pBody)
+			World.DestroyBody(It->second.m_pBody);
+		It = s_Box2D.m_WheelJoints.erase(It);
+	}
 
 	for(auto It = s_Box2D.m_BlockBodies.begin(); It != s_Box2D.m_BlockBodies.end();)
 	{
@@ -1662,6 +1883,99 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		BodyData.m_pBody->GetUserData().pointer = reinterpret_cast<uintptr_t>(pBlock);
 	}
 
+	const float WheelFriction = std::clamp(g_Config.m_SvBuilderWheelFriction, 0, 400) / 100.0f;
+	const float WheelTravel = std::clamp(g_Config.m_SvBuilderWheelSuspensionTravel, 2, 32) * InvPhysScale;
+	const float WheelHz = (float)std::clamp(g_Config.m_SvBuilderWheelSuspensionHz, 1, 20);
+	const float WheelDampingRatio = std::clamp(g_Config.m_SvBuilderWheelSuspensionDamping, 0, 200) / 100.0f;
+	for(CBuilderWheel *pWheel : ActiveWheels)
+	{
+		if(!pWheel || pWheel->IsMarkedForDestroy())
+			continue;
+		CPhysicalBlock *pBlock = pWheel->GetAttachedPhysicalBlock();
+		auto ChassisIt = pBlock ? s_Box2D.m_BlockBodies.find(pBlock) : s_Box2D.m_BlockBodies.end();
+		if(!pBlock || ChassisIt == s_Box2D.m_BlockBodies.end())
+			continue;
+		b2Body *pChassisBody = ChassisIt->second;
+		if(!pChassisBody)
+			continue;
+
+		const vec2 LocalAnchor = pWheel->GetLocalAnchor();
+		const vec2 RestPos = pBlock->LocalAnchorToWorld(LocalAnchor);
+		const vec2 PredictedWheelPos = RestPos + pBlock->m_Vel;
+		BoundsMin.x = minimum(BoundsMin.x, minimum(RestPos.x, PredictedWheelPos.x) - pWheel->GetWheelRadius() - 64.0f);
+		BoundsMin.y = minimum(BoundsMin.y, minimum(RestPos.y, PredictedWheelPos.y) - pWheel->GetWheelRadius() - 64.0f);
+		BoundsMax.x = maximum(BoundsMax.x, maximum(RestPos.x, PredictedWheelPos.x) + pWheel->GetWheelRadius() + 64.0f);
+		BoundsMax.y = maximum(BoundsMax.y, maximum(RestPos.y, PredictedWheelPos.y) + pWheel->GetWheelRadius() + 64.0f);
+
+		auto WheelIt = s_Box2D.m_WheelJoints.find(pWheel);
+		if(WheelIt == s_Box2D.m_WheelJoints.end())
+		{
+			b2BodyDef WheelBodyDef;
+			WheelBodyDef.type = b2_dynamicBody;
+			WheelBodyDef.position.Set(RestPos.x * InvPhysScale, RestPos.y * InvPhysScale);
+			WheelBodyDef.angle = 0.0f;
+			WheelBodyDef.linearVelocity = pChassisBody->GetLinearVelocity();
+			WheelBodyDef.angularVelocity = pBlock->m_Vel.x * InvPhysScale / maximum(pWheel->GetWheelRadius() * InvPhysScale, 0.05f);
+			WheelBodyDef.linearDamping = 0.015f;
+			WheelBodyDef.angularDamping = 0.015f;
+			WheelBodyDef.bullet = true;
+			WheelBodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pWheel);
+			b2Body *pWheelBody = World.CreateBody(&WheelBodyDef);
+
+			b2CircleShape WheelShape;
+			WheelShape.m_radius = pWheel->GetWheelRadius() * InvPhysScale;
+			b2FixtureDef WheelFixtureDef;
+			WheelFixtureDef.shape = &WheelShape;
+			WheelFixtureDef.density = pBlock->GetPhysicsDensity() * 0.45f;
+			WheelFixtureDef.friction = WheelFriction;
+			WheelFixtureDef.restitution = 0.0f;
+			WheelFixtureDef.filter.categoryBits = Box2DCategoryWheel;
+			WheelFixtureDef.filter.maskBits = Box2DCategoryStatic | Box2DCategoryBlockSolver | Box2DCategoryCharacter;
+			pWheelBody->CreateFixture(&WheelFixtureDef);
+
+			vec2 LocalAxis = WheelSuspensionAxisFromLocalAnchor(pBlock->m_vLocalCells, LocalAnchor);
+			vec2 WorldAxis = pBlock->RotateLocal(LocalAxis);
+			if(length_squared(WorldAxis) <= 0.0001f)
+				WorldAxis = vec2(0.0f, 1.0f);
+			WorldAxis = normalize(WorldAxis);
+
+			b2WheelJointDef JointDef;
+			JointDef.Initialize(pChassisBody, pWheelBody, pWheelBody->GetWorldCenter(), b2Vec2(WorldAxis.x, WorldAxis.y));
+			JointDef.collideConnected = false;
+			JointDef.enableLimit = true;
+			JointDef.lowerTranslation = -WheelTravel;
+			JointDef.upperTranslation = WheelTravel;
+			JointDef.enableMotor = false;
+			JointDef.maxMotorTorque = 0.0f;
+			JointDef.motorSpeed = 0.0f;
+			b2LinearStiffness(JointDef.stiffness, JointDef.damping, WheelHz, WheelDampingRatio, pChassisBody, pWheelBody);
+			b2WheelJoint *pJoint = static_cast<b2WheelJoint *>(World.CreateJoint(&JointDef));
+			s_Box2D.m_WheelJoints.emplace(pWheel, SWheelJointCacheEntry{pWheelBody, pJoint, pBlock});
+			WheelIt = s_Box2D.m_WheelJoints.find(pWheel);
+		}
+
+		if(WheelIt == s_Box2D.m_WheelJoints.end() || !WheelIt->second.m_pBody || !WheelIt->second.m_pJoint)
+			continue;
+		b2Body *pWheelBody = WheelIt->second.m_pBody;
+		b2WheelJoint *pJoint = WheelIt->second.m_pJoint;
+		float WheelStiffness = 0.0f;
+		float WheelDamping = 0.0f;
+		b2LinearStiffness(WheelStiffness, WheelDamping, WheelHz, WheelDampingRatio, pChassisBody, pWheelBody);
+		const b2Vec2 WheelBodyPos = pWheelBody->GetPosition();
+		const vec2 WheelPosPx(WheelBodyPos.x * PhysScale, WheelBodyPos.y * PhysScale);
+		if(length_squared(WheelPosPx - RestPos) > 128.0f * 128.0f)
+		{
+			pWheelBody->SetTransform(b2Vec2(RestPos.x * InvPhysScale, RestPos.y * InvPhysScale), pWheelBody->GetAngle());
+			pWheelBody->SetLinearVelocity(pChassisBody->GetLinearVelocity());
+		}
+		pWheelBody->SetAwake(true);
+		pWheelBody->GetUserData().pointer = reinterpret_cast<uintptr_t>(pWheel);
+		pJoint->EnableLimit(true);
+		pJoint->SetLimits(-WheelTravel, WheelTravel);
+		pJoint->SetStiffness(WheelStiffness);
+		pJoint->SetDamping(WheelDamping);
+	}
+
 	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
 	int MinGx = (int)floor(BoundsMin.x / 32.0f);
 	int MaxGx = (int)floor(BoundsMax.x / 32.0f);
@@ -1684,6 +1998,10 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			{
 				CBuilderBlock *pBlock = pController->GetBlockAtGrid(Gx, Gy);
 				if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
+					continue;
+				CBuilderHinge *pHinge = pController->GetHingeAtGrid(Gx, Gy);
+				if(pHinge && !pHinge->IsMarkedForDestroy() && pHinge->HasStaticAnchor() &&
+					(pHinge->GetBaseBlock() == pBlock || pHinge->GetOverlayBlock() == pBlock))
 					continue;
 				if(!pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient))
 					continue;
@@ -1785,16 +2103,69 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		FixtureDef.friction = 0.03f;
 		FixtureDef.restitution = 0.0f;
 		FixtureDef.filter.categoryBits = Box2DCategoryCharacter;
-		FixtureDef.filter.maskBits = Box2DCategoryBlockCharacter;
+		FixtureDef.filter.maskBits = Box2DCategoryBlockCharacter | Box2DCategoryWheel | Box2DCategoryStatic;
 		CharData.m_pBody->CreateFixture(&FixtureDef);
 	}
 
-	static constexpr int SubSteps = 4;
-	static constexpr float TimeStep = 1.0f / (float)SubSteps;
+	if(!s_Box2D.m_pGroundBody)
+	{
+		b2BodyDef GroundBodyDef;
+		s_Box2D.m_pGroundBody = World.CreateBody(&GroundBodyDef);
+	}
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CBuilderHinge *pHinge = dynamic_cast<CBuilderHinge *>(pEnt);
+		if(!pHinge || pHinge->IsMarkedForDestroy() || !pHinge->IsReadyForJoint())
+			continue;
+
+		CPhysicalBlock *pBlockA = pHinge->GetBlockA();
+		CPhysicalBlock *pBlockB = pHinge->GetBlockB();
+		const bool StaticAnchor = pHinge->HasStaticAnchor();
+		CPhysicalBlock *pJointBlockA = pBlockA ? pBlockA : pBlockB;
+		CPhysicalBlock *pJointBlockB = StaticAnchor ? nullptr : pBlockB;
+		auto BodyAIt = pJointBlockA ? s_Box2D.m_BlockBodies.find(pJointBlockA) : s_Box2D.m_BlockBodies.end();
+		auto BodyBIt = (!StaticAnchor && pJointBlockB) ? s_Box2D.m_BlockBodies.find(pJointBlockB) : s_Box2D.m_BlockBodies.end();
+		if(BodyAIt == s_Box2D.m_BlockBodies.end())
+			continue;
+		b2Body *pBodyA = BodyAIt->second;
+		b2Body *pBodyB = StaticAnchor ? s_Box2D.m_pGroundBody : (BodyBIt != s_Box2D.m_BlockBodies.end() ? BodyBIt->second : nullptr);
+		if(!pBodyA || !pBodyB || pBodyA == pBodyB)
+			continue;
+
+		auto JointIt = s_Box2D.m_HingeJoints.find(pHinge);
+		if(JointIt != s_Box2D.m_HingeJoints.end())
+			continue;
+
+		const vec2 Anchor = pHinge->GetAnchorPos();
+		b2RevoluteJointDef JointDef;
+		JointDef.bodyA = pBodyA;
+		JointDef.bodyB = pBodyB;
+		const vec2 LocalA = pBlockA ? pHinge->GetLocalAnchorA() : pHinge->GetLocalAnchorB();
+		JointDef.localAnchorA.Set(LocalA.x * InvPhysScale, LocalA.y * InvPhysScale);
+		if(StaticAnchor)
+			JointDef.localAnchorB = pBodyB->GetLocalPoint(b2Vec2(Anchor.x * InvPhysScale, Anchor.y * InvPhysScale));
+		else
+		{
+			const vec2 LocalB = pHinge->GetLocalAnchorB();
+			JointDef.localAnchorB.Set(LocalB.x * InvPhysScale, LocalB.y * InvPhysScale);
+		}
+		JointDef.referenceAngle = pBodyB->GetAngle() - pBodyA->GetAngle();
+		JointDef.collideConnected = false;
+		JointDef.enableLimit = false;
+		JointDef.enableMotor = false;
+		b2RevoluteJoint *pJoint = static_cast<b2RevoluteJoint *>(World.CreateJoint(&JointDef));
+		s_Box2D.m_HingeJoints.emplace(pHinge, SHingeJointCacheEntry{pJoint, pJointBlockA, pJointBlockB, StaticAnchor});
+	}
+
+	const int SubSteps = std::clamp(g_Config.m_SvBuilderPhysicsSubsteps, 1, 8);
+	const float TimeStep = BuilderPhysicsStepScale(Server()->TickSpeed()) / (float)SubSteps;
 	for(int i = 0; i < SubSteps; i++)
 		World.Step(TimeStep, 12, 8);
 
-	for(b2Contact *pContact = World.GetContactList(); pContact; pContact = pContact->GetNext())
+	int ProcessedContacts = 0;
+	static constexpr int MaxProcessedContacts = 4096;
+	for(b2Contact *pContact = World.GetContactList(); pContact && ProcessedContacts < MaxProcessedContacts; pContact = pContact->GetNext(), ProcessedContacts++)
 	{
 		if(!pContact->IsTouching())
 			continue;
@@ -1806,23 +2177,29 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		const bool StaticB = (CategoryB & Box2DCategoryStatic) != 0;
 		const bool CharacterA = (CategoryA & Box2DCategoryCharacter) != 0;
 		const bool CharacterB = (CategoryB & Box2DCategoryCharacter) != 0;
+		const bool WheelA = (CategoryA & Box2DCategoryWheel) != 0;
+		const bool WheelB = (CategoryB & Box2DCategoryWheel) != 0;
 		const bool BlockA = (CategoryA & (Box2DCategoryBlockSolver | Box2DCategoryBlockCharacter)) != 0;
 		const bool BlockB = (CategoryB & (Box2DCategoryBlockSolver | Box2DCategoryBlockCharacter)) != 0;
 		CCharacter *pCharA = CharacterA ? reinterpret_cast<CCharacter *>(pBodyA->GetUserData().pointer) : nullptr;
 		CCharacter *pCharB = CharacterB ? reinterpret_cast<CCharacter *>(pBodyB->GetUserData().pointer) : nullptr;
 		CPhysicalBlock *pBlockA = BlockA ? reinterpret_cast<CPhysicalBlock *>(pBodyA->GetUserData().pointer) : nullptr;
 		CPhysicalBlock *pBlockB = BlockB ? reinterpret_cast<CPhysicalBlock *>(pBodyB->GetUserData().pointer) : nullptr;
+		CBuilderWheel *pWheelA = WheelA ? reinterpret_cast<CBuilderWheel *>(pBodyA->GetUserData().pointer) : nullptr;
+		CBuilderWheel *pWheelB = WheelB ? reinterpret_cast<CBuilderWheel *>(pBodyB->GetUserData().pointer) : nullptr;
 
-		if((pBlockA && StaticB) || (pBlockB && StaticA))
+		if((pBlockA && StaticB) || (pBlockB && StaticA) || (pWheelA && StaticB) || (pWheelB && StaticA))
 		{
-			CPhysicalBlock *pBlock = pBlockA ? pBlockA : pBlockB;
+			CPhysicalBlock *pWheelBlock = pWheelA ? pWheelA->GetAttachedPhysicalBlock() : (pWheelB ? pWheelB->GetAttachedPhysicalBlock() : nullptr);
+			CPhysicalBlock *pBlock = pBlockA ? pBlockA : (pBlockB ? pBlockB : pWheelBlock);
 			auto BlockBodyIt = BlockBodyByEntity.find(pBlock);
 			if(BlockBodyIt != BlockBodyByEntity.end())
 			{
 				b2WorldManifold WorldManifold;
 				pContact->GetWorldManifold(&WorldManifold);
 				const b2Vec2 Normal = WorldManifold.normal;
-				const b2Vec2 NormalOnBlock = pBlockA ? b2Vec2(-Normal.x, -Normal.y) : Normal;
+				const bool DynamicBodyIsA = pBlockA || pWheelA;
+				const b2Vec2 NormalOnBlock = DynamicBodyIsA ? b2Vec2(-Normal.x, -Normal.y) : Normal;
 				if(NormalOnBlock.y < -0.45f && absolute(NormalOnBlock.y) > absolute(NormalOnBlock.x))
 					BlockBodyIt->second->m_HasStaticSupportContact = true;
 				else if(absolute(NormalOnBlock.x) > 0.45f)
@@ -1831,10 +2208,11 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		}
 
 		CCharacter *pChar = pCharA ? pCharA : pCharB;
-		CPhysicalBlock *pBlock = pBlockA ? pBlockA : pBlockB;
+		CPhysicalBlock *pWheelBlockForChar = pWheelA ? pWheelA->GetAttachedPhysicalBlock() : (pWheelB ? pWheelB->GetAttachedPhysicalBlock() : nullptr);
+		CPhysicalBlock *pBlock = pBlockA ? pBlockA : (pBlockB ? pBlockB : pWheelBlockForChar);
 		if(!pChar)
 			continue;
-		const bool HasBlockContact = (pCharA && pBlockB) || (pCharB && pBlockA);
+		const bool HasBlockContact = (pCharA && (pBlockB || pWheelB)) || (pCharB && (pBlockA || pWheelA));
 		if(!HasBlockContact)
 			continue;
 
@@ -1853,7 +2231,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		if(NormalOnChar.y < -0.45f && absolute(NormalOnChar.y) > absolute(NormalOnChar.x))
 			pCharData->m_SupportedByBlock = true;
 
-		b2Body *pBlockBody = pBlockA ? pBodyA : pBodyB;
+		b2Body *pBlockBody = pBlockA ? pBodyA : (pBlockB ? pBodyB : (pWheelA ? pBodyA : (pWheelB ? pBodyB : nullptr)));
 		if(pBlock && pBlockBody)
 		{
 			b2Vec2 BlockVel = pBlockBody->GetLinearVelocity();
@@ -1896,9 +2274,22 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		const float SolvedAngle = BodyData.m_pBody->GetAngle();
 		const vec2 StartVel = pBlock->m_Vel;
 		vec2 SolvedVel(BodyVel.x * PhysScale, BodyVel.y * PhysScale);
+		if(!IsFiniteVec(SolvedPos) || !IsFiniteVec(SolvedVel) || !std::isfinite(SolvedAngle) || !std::isfinite(BodyData.m_pBody->GetAngularVelocity()))
+		{
+			pBlock->Reset();
+			continue;
+		}
 
-		pBlock->m_Pos = SolvedPos;
-		pBlock->m_Angle = SolvedAngle;
+		vec2 SolveDelta = SolvedPos - BodyData.m_StartPos;
+		bool ExcessiveSolveDelta = false;
+		if(length(SolveDelta) > 96.0f)
+		{
+			SolveDelta = ClampVectorLength(SolveDelta, 96.0f);
+			ExcessiveSolveDelta = true;
+		}
+
+		pBlock->m_Pos = BodyData.m_StartPos + SolveDelta;
+		pBlock->m_Angle = std::isfinite(SolvedAngle) ? SolvedAngle : BodyData.m_StartAngle;
 
 		if(BodyData.m_HasStaticSupportContact && !BodyData.m_HasStaticSideContact)
 		{
@@ -1908,6 +2299,11 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		}
 		pBlock->m_Vel = SolvedVel;
 		pBlock->m_AngularVel = BodyData.m_pBody->GetAngularVelocity();
+		if(ExcessiveSolveDelta)
+		{
+			pBlock->m_Vel *= 0.35f;
+			pBlock->m_AngularVel *= 0.35f;
+		}
 		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
 		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
 		if(absolute(pBlock->m_AngularVel) > 0.14f && length(pBlock->m_Vel) > 18.0f)
@@ -1919,6 +2315,23 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		pBlock->m_BlockedUp = false;
 		if(pBlock->GameLayerClipped(pBlock->m_Pos))
 			pBlock->Reset();
+	}
+
+	for(auto &Entry : s_Box2D.m_WheelJoints)
+	{
+		CBuilderWheel *pWheel = Entry.first;
+		b2Body *pWheelBody = Entry.second.m_pBody;
+		if(!pWheel || pWheel->IsMarkedForDestroy() || !pWheelBody)
+			continue;
+		const b2Vec2 WheelPos = pWheelBody->GetPosition();
+		const float WheelAngle = pWheelBody->GetAngle();
+		const vec2 WheelPosPx(WheelPos.x * PhysScale, WheelPos.y * PhysScale);
+		if(!IsFiniteVec(WheelPosPx) || !std::isfinite(WheelAngle))
+		{
+			pWheel->Reset();
+			continue;
+		}
+		pWheel->SetPhysicsState(WheelPosPx, WheelAngle, Server()->Tick());
 	}
 
 	for(SCharacterBody &CharData : vCharacterBodies)
@@ -1948,7 +2361,31 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		if(DeltaLength > 48.0f)
 			SolvedPos = CurrentPos + Delta * (48.0f / DeltaLength);
 		if(Collision()->TestBox(SolvedPos, CCharacterCore::PhysicalSizeVec2()))
-			continue;
+		{
+			vec2 SafePos = CurrentPos;
+			const vec2 XOnly(SolvedPos.x, CurrentPos.y);
+			const vec2 YOnly(CurrentPos.x, SolvedPos.y);
+			if(!Collision()->TestBox(XOnly, CCharacterCore::PhysicalSizeVec2()))
+				SafePos = XOnly;
+			else if(!Collision()->TestBox(YOnly, CCharacterCore::PhysicalSizeVec2()))
+				SafePos = YOnly;
+			else
+			{
+				const vec2 SafeDelta = SolvedPos - CurrentPos;
+				const float SafeDeltaLen = length(SafeDelta);
+				const int Steps = std::clamp((int)(SafeDeltaLen / 2.0f) + 1, 1, 24);
+				for(int Step = 1; Step <= Steps; Step++)
+				{
+					const vec2 Candidate = CurrentPos + SafeDelta * ((float)Step / (float)Steps);
+					if(Collision()->TestBox(Candidate, CCharacterCore::PhysicalSizeVec2()))
+						break;
+					SafePos = Candidate;
+				}
+			}
+			if(distance(SafePos, CurrentPos) <= 0.01f)
+				continue;
+			SolvedPos = SafePos;
+		}
 
 		vec2 SolvedVel(BodyVel.x * PhysScale, BodyVel.y * PhysScale);
 		const vec2 CurrentVel = pChar->Core()->m_Vel;

@@ -1,0 +1,2362 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index fc46bfe..f0b42db 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -2750,6 +2750,10 @@ if(SERVER)
+     entities/builder_block.h
+     entities/builder_rope.cpp
+     entities/builder_rope.h
++    entities/builder_seat.cpp
++    entities/builder_seat.h
++    entities/builder_thruster.cpp
++    entities/builder_thruster.h
+     entities/builder_winch.cpp
+     entities/builder_winch.h
+     entities/physical_tool_selector.cpp
+@@ -2896,6 +2900,7 @@ if(SERVER)
+       PROPERTY OUTPUT_NAME ${SERVER_EXECUTABLE}
+   )
+   target_link_libraries(game-server ${LIBS_SERVER})
++  set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT game-server)
+   list(APPEND TARGETS_OWN game-server)
+   list(APPEND TARGETS_LINK game-server)
+ 
+diff --git a/src/game/server/entities/builder_rope.cpp b/src/game/server/entities/builder_rope.cpp
+index 60226d1..508b705 100644
+--- a/src/game/server/entities/builder_rope.cpp
++++ b/src/game/server/entities/builder_rope.cpp
+@@ -1,6 +1,8 @@
+ #include "builder_rope.h"
+ 
+ #include "builder_winch.h"
++#include "builder_seat.h"
++#include "builder_thruster.h"
+ #include "physical_block.h"
+ 
+ #include <algorithm>
+@@ -38,11 +40,21 @@ static bool SegmentsIntersect(vec2 A, vec2 B, vec2 C, vec2 D)
+ 	return t >= 0.0f && t <= 1.0f && u >= 0.0f && u <= 1.0f;
+ }
+ 
++static CPhysicalBlock *GetAnchorPhysicalBody(const SBuilderRopeAnchor &Anchor)
++{
++	if(Anchor.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && Anchor.m_pBlock && !Anchor.m_pBlock->IsMarkedForDestroy())
++		return Anchor.m_pBlock;
++	if(Anchor.m_Type == ERopeAnchorType::WINCH && Anchor.m_pWinch)
++		return Anchor.m_pWinch->GetAttachedPhysicalBlock();
++	return nullptr;
++}
++
+ CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB) :
+ 	CEntity(pGameWorld, CGameWorld::ENTTYPE_PROJECTILE, vec2(0.0f, 0.0f), 0),
+ 	m_OwnerId(OwnerId),
+ 	m_AnchorA(AnchorA),
+ 	m_AnchorB(AnchorB),
++	m_OriginalLength(32.0f),
+ 	m_RestLength(32.0f)
+ {
+ 	vec2 PosA;
+@@ -50,7 +62,8 @@ CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRo
+ 	if(GetAnchorPos(m_AnchorA, &PosA) && GetAnchorPos(m_AnchorB, &PosB))
+ 	{
+ 		m_Pos = (PosA + PosB) * 0.5f;
+-		m_RestLength = maximum(distance(PosA, PosB), 32.0f);
++		m_OriginalLength = maximum(distance(PosA, PosB), 32.0f);
++		m_RestLength = m_OriginalLength;
+ 	}
+ 	GameWorld()->InsertEntity(this);
+ 	if(m_AnchorA.m_Type == ERopeAnchorType::WINCH && m_AnchorA.m_pWinch)
+@@ -93,6 +106,20 @@ bool CBuilderRope::GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOu
+ 		*pOutPos = Anchor.m_pWinch->GetAttachPos();
+ 		return true;
+ 	}
++	if(Anchor.m_Type == ERopeAnchorType::DRIVING_SEAT)
++	{
++		if(!Anchor.m_pSeat || Anchor.m_pSeat->IsMarkedForDestroy())
++			return false;
++		*pOutPos = Anchor.m_pSeat->GetAttachPos();
++		return true;
++	}
++	if(Anchor.m_Type == ERopeAnchorType::THRUSTER)
++	{
++		if(!Anchor.m_pThruster || Anchor.m_pThruster->IsMarkedForDestroy())
++			return false;
++		*pOutPos = Anchor.m_pThruster->GetAttachPos();
++		return true;
++	}
+ 	if(Anchor.m_Type == ERopeAnchorType::PHYSICAL_BLOCK)
+ 	{
+ 		if(!Anchor.m_pBlock || Anchor.m_pBlock->IsMarkedForDestroy())
+@@ -124,6 +151,14 @@ bool CBuilderRope::IsVisibleTo(int SnappingClient)
+ 		return false;
+ 	if(m_AnchorB.m_Type == ERopeAnchorType::WINCH && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
+ 		return false;
++	if(m_AnchorA.m_Type == ERopeAnchorType::DRIVING_SEAT && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
++		return false;
++	if(m_AnchorB.m_Type == ERopeAnchorType::DRIVING_SEAT && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
++		return false;
++	if(m_AnchorA.m_Type == ERopeAnchorType::THRUSTER && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
++		return false;
++	if(m_AnchorB.m_Type == ERopeAnchorType::THRUSTER && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
++		return false;
+ 	return true;
+ }
+ 
+@@ -150,21 +185,42 @@ void CBuilderRope::ApplyElasticForces(vec2 PosA, vec2 PosB)
+ 		return;
+ 	const vec2 Dir = Delta / Len;
+ 	const float Pull = std::clamp(Stretch * 0.012f, 0.0f, 3.2f);
+-	if(Stretch > maximum(320.0f, m_RestLength * 0.85f))
++	if(Stretch > maximum(320.0f, m_OriginalLength * 0.85f))
+ 	{
+ 		m_MarkedForDestroy = true;
+ 		return;
+ 	}
+ 
+-	if(m_AnchorA.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && m_AnchorA.m_pBlock && !m_AnchorA.m_pBlock->IsMarkedForDestroy())
+-		m_AnchorA.m_pBlock->ApplyRopeForce(m_AnchorA.m_LocalPos, Dir * Pull);
+-	if(m_AnchorB.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && m_AnchorB.m_pBlock && !m_AnchorB.m_pBlock->IsMarkedForDestroy())
+-		m_AnchorB.m_pBlock->ApplyRopeForce(m_AnchorB.m_LocalPos, -Dir * Pull);
++	CPhysicalBlock *pBodyA = GetAnchorPhysicalBody(m_AnchorA);
++	CPhysicalBlock *pBodyB = GetAnchorPhysicalBody(m_AnchorB);
++	if(pBodyA && pBodyA == pBodyB)
++		return;
++
++	ApplyAnchorForce(m_AnchorA, Dir * Pull);
++	ApplyAnchorForce(m_AnchorB, -Dir * Pull);
+ }
+ 
+ void CBuilderRope::SetRestLength(float Length)
+ {
+-	m_RestLength = std::clamp(Length, 32.0f, 960.0f);
++	const float MaxLength = maximum(m_OriginalLength * 2.0f, 32.0f);
++	m_RestLength = std::clamp(Length, 4.0f, MaxLength);
++}
++
++void CBuilderRope::SetRestScale(float Scale)
++{
++	SetRestLength(m_OriginalLength * std::clamp(Scale, 0.02f, 2.0f));
++}
++
++bool CBuilderRope::ApplyAnchorForce(const SBuilderRopeAnchor &Anchor, vec2 Force)
++{
++	if(Anchor.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && Anchor.m_pBlock && !Anchor.m_pBlock->IsMarkedForDestroy())
++	{
++		Anchor.m_pBlock->ApplyRopeForce(Anchor.m_LocalPos, Force);
++		return true;
++	}
++	if(Anchor.m_Type == ERopeAnchorType::WINCH && Anchor.m_pWinch && !Anchor.m_pWinch->IsMarkedForDestroy())
++		return Anchor.m_pWinch->ApplyRopeForce(Force);
++	return false;
+ }
+ 
+ void CBuilderRope::OnWinchDestroyed(CBuilderWinch *pWinch)
+@@ -183,24 +239,24 @@ std::vector<vec2> CBuilderRope::BuildVisualPoints(vec2 PosA, vec2 PosB) const
+ 	if(Len < 1.0f)
+ 		return vPoints;
+ 
+-	const float Spacing = 32.0f;
++	const float StretchRatio = m_RestLength > 1.0f ? std::clamp(Len / m_RestLength, 1.0f, 2.5f) : 2.5f;
++	const float Spacing = 32.0f * StretchRatio;
+ 	const int MaxPoints = 48;
+ 	const vec2 Delta = PosB - PosA;
+ 	const vec2 Dir = Delta / Len;
+ 	const float Slack = maximum(0.0f, m_RestLength - Len);
+ 	const float Sag = minimum(48.0f, Slack * 0.22f + 4.0f);
++	const int PointCount = std::clamp((int)(Len / Spacing) + 2, 2, MaxPoints);
+ 
+-	vPoints.reserve(std::min(MaxPoints, (int)(Len / Spacing) + 2));
+-	for(float Along = 0.0f; Along < Len - 12.0f && (int)vPoints.size() < MaxPoints - 1; Along += Spacing)
++	vPoints.reserve(PointCount);
++	for(int i = 0; i < PointCount; i++)
+ 	{
+-		const float t = Along / Len;
+-		vec2 Pos = PosA + Dir * Along;
++		const float t = PointCount == 1 ? 0.0f : (float)i / (float)(PointCount - 1);
++		vec2 Pos = PosA + Dir * (Len * t);
+ 		if(Slack > 0.0f)
+ 			Pos.y += sinf(t * pi) * Sag;
+ 		vPoints.push_back(Pos);
+ 	}
+-	if((int)vPoints.size() < MaxPoints)
+-		vPoints.push_back(PosB);
+ 	return vPoints;
+ }
+ 
+diff --git a/src/game/server/entities/builder_rope.h b/src/game/server/entities/builder_rope.h
+index 0c825f3..6ad2861 100644
+--- a/src/game/server/entities/builder_rope.h
++++ b/src/game/server/entities/builder_rope.h
+@@ -8,6 +8,8 @@
+ class CPhysicalBlock;
+ class CBuilderBlock;
+ class CBuilderWinch;
++class CBuilderSeat;
++class CBuilderThruster;
+ 
+ enum class ERopeAnchorType
+ {
+@@ -15,6 +17,8 @@ enum class ERopeAnchorType
+ 	GROUND,
+ 	BUILDER_BLOCK,
+ 	WINCH,
++	DRIVING_SEAT,
++	THRUSTER,
+ 	PHYSICAL_BLOCK,
+ };
+ 
+@@ -25,6 +29,8 @@ struct SBuilderRopeAnchor
+ 	CPhysicalBlock *m_pBlock = nullptr;
+ 	CBuilderBlock *m_pBuilderBlock = nullptr;
+ 	CBuilderWinch *m_pWinch = nullptr;
++	CBuilderSeat *m_pSeat = nullptr;
++	CBuilderThruster *m_pThruster = nullptr;
+ 	vec2 m_LocalPos = vec2(0.0f, 0.0f);
+ 	int m_BlockOwner = -1;
+ 	int m_BlockType = -1;
+@@ -37,6 +43,7 @@ class CBuilderRope : public CEntity
+ 	int m_OwnerId;
+ 	SBuilderRopeAnchor m_AnchorA;
+ 	SBuilderRopeAnchor m_AnchorB;
++	float m_OriginalLength;
+ 	float m_RestLength;
+ 	std::vector<int> m_vPointIds;
+ 
+@@ -44,6 +51,7 @@ class CBuilderRope : public CEntity
+ 	bool IsVisibleTo(int SnappingClient);
+ 	void EnsurePointIds(int Count);
+ 	void ApplyElasticForces(vec2 PosA, vec2 PosB);
++	bool ApplyAnchorForce(const SBuilderRopeAnchor &Anchor, vec2 Force);
+ 	std::vector<vec2> BuildVisualPoints(vec2 PosA, vec2 PosB) const;
+ 
+ public:
+@@ -56,7 +64,10 @@ public:
+ 	int GetOwnerId() const override { return m_OwnerId; }
+ 	bool IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit = nullptr) const;
+ 	float GetRestLength() const { return m_RestLength; }
++	float GetOriginalLength() const { return m_OriginalLength; }
++	float GetRestScale() const { return m_OriginalLength > 0.0f ? m_RestLength / m_OriginalLength : 1.0f; }
+ 	void SetRestLength(float Length);
++	void SetRestScale(float Scale);
+ 	void OnWinchDestroyed(CBuilderWinch *pWinch);
+ 
+ 	static bool GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos);
+diff --git a/src/game/server/entities/builder_winch.cpp b/src/game/server/entities/builder_winch.cpp
+index 686adbb..8bfd016 100644
+--- a/src/game/server/entities/builder_winch.cpp
++++ b/src/game/server/entities/builder_winch.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "builder_block.h"
+ #include "builder_rope.h"
++#include "builder_seat.h"
+ #include "physical_block.h"
+ 
+ #include <algorithm>
+@@ -26,6 +27,8 @@ CBuilderWinch::CBuilderWinch(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, bool
+ 
+ CBuilderWinch::~CBuilderWinch()
+ {
++	if(CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController))
++		pController->OnBuilderWinchDestroyed(this);
+ 	if(m_pRope && !m_pRope->IsMarkedForDestroy())
+ 		m_pRope->OnWinchDestroyed(this);
+ 	for(int Id : m_LaserIds)
+@@ -88,8 +91,25 @@ void CBuilderWinch::AttachToPhysicalBlock(CPhysicalBlock *pBlock)
+ {
+ 	if(!pBlock || pBlock->IsMarkedForDestroy())
+ 		return;
++	const vec2 AttachPos = GetAttachPos();
+ 	m_pAttachedBlock = pBlock;
+-	m_LocalPos = pBlock->WorldToLocalAnchor(GetAttachPos());
++	m_LocalPos = pBlock->WorldToLocalAnchor(AttachPos);
++	m_Pos = AttachPos;
++}
++
++CPhysicalBlock *CBuilderWinch::GetAttachedPhysicalBlock() const
++{
++	if(!m_pAttachedBlock || m_pAttachedBlock->IsMarkedForDestroy())
++		return nullptr;
++	return m_pAttachedBlock;
++}
++
++bool CBuilderWinch::ApplyRopeForce(vec2 Force)
++{
++	if(!m_pAttachedBlock || m_pAttachedBlock->IsMarkedForDestroy())
++		return false;
++	m_pAttachedBlock->ApplyRopeForce(m_LocalPos, Force);
++	return true;
+ }
+ 
+ bool CBuilderWinch::CanBindRope() const
+@@ -160,16 +180,20 @@ void CBuilderWinch::Tick()
+ 
+ void CBuilderWinch::DrawWinch(int SnappingClient, bool Preview)
+ {
+-	EnsureLaserIds(2);
++	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
++	const bool SeatConnected = !Preview && pController && pController->IsWinchConnectedToSeat(this);
++	EnsureLaserIds(SeatConnected ? 3 : 2);
+ 	const vec2 Pos = GetAttachPos();
+ 	const int Ver = GameServer()->GetClientVersion(SnappingClient);
+ 	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
+ 	const int Color = Preview ? 0xFFFFFF : (HasUsableRope() ? 0x66CCFF : 0xD0D0D0);
+-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], Pos, Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_DOOR, 0, Color);
++	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], Pos, Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+ 
+ 	vec2 MountDir;
+ 	if(FindMountDirection(&MountDir))
+-		GameServer()->SnapLaserObject(Ctx, m_LaserIds[1], Pos, Pos + MountDir * 16.0f, Server()->Tick(), -1, LASERTYPE_DOOR, 0, Color);
++		GameServer()->SnapLaserObject(Ctx, m_LaserIds[1], Pos, Pos + MountDir * 15.0f, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
++	if(SeatConnected)
++		GameServer()->SnapLaserObject(Ctx, m_LaserIds[2], Pos + vec2(0.0f, -13.0f), Pos + vec2(1.0f, -13.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0x66CCFF);
+ }
+ 
+ void CBuilderWinch::Snap(int SnappingClient)
+@@ -180,6 +204,12 @@ void CBuilderWinch::Snap(int SnappingClient)
+ 	{
+ 		if(SnappingClient != m_OwnerId)
+ 			return;
++		CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
++		if(pController && pController->ShouldSuppressPreviewPlacement(m_OwnerId))
++			return;
++		CPlayer *pPlayer = GameServer()->m_apPlayers[m_OwnerId];
++		if(pController && pPlayer && pPlayer->GetCharacter() && pController->FindUsableWinchNear(m_OwnerId, pPlayer->GetCharacter()->GetPos()))
++			return;
+ 		DrawWinch(SnappingClient, true);
+ 		return;
+ 	}
+@@ -212,6 +242,9 @@ bool CBuilderWinch::CanPlaceAt(vec2 Pos)
+ 	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+ 		pEnt; pEnt = pEnt->TypeNext())
+ 	{
++		CBuilderSeat *pSeat = dynamic_cast<CBuilderSeat *>(pEnt);
++		if(pSeat && !pSeat->IsMarkedForDestroy() && distance(pSeat->GetAttachPos(), GridPos) < 24.0f)
++			return false;
+ 		CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
+ 		if(pWinch && pWinch != this && !pWinch->IsMarkedForDestroy() && pWinch->GetOwnerId() == m_OwnerId && distance(pWinch->GetAttachPos(), GridPos) < 24.0f)
+ 			return false;
+diff --git a/src/game/server/entities/builder_winch.h b/src/game/server/entities/builder_winch.h
+index 46421a9..777ce7d 100644
+--- a/src/game/server/entities/builder_winch.h
++++ b/src/game/server/entities/builder_winch.h
+@@ -33,7 +33,9 @@ public:
+ 
+ 	vec2 GetAttachPos() const;
+ 	void AttachToPhysicalBlock(CPhysicalBlock *pBlock);
++	CPhysicalBlock *GetAttachedPhysicalBlock() const;
+ 	bool IsAttachedToPhysicalBlock() const { return m_pAttachedBlock != nullptr; }
++	bool ApplyRopeForce(vec2 Force);
+ 	bool CanBindRope() const;
+ 	void BindRope(CBuilderRope *pRope);
+ 	void UnbindRope(CBuilderRope *pRope);
+diff --git a/src/game/server/entities/character.cpp b/src/game/server/entities/character.cpp
+index 63daf50..71e2a7a 100644
+--- a/src/game/server/entities/character.cpp
++++ b/src/game/server/entities/character.cpp
+@@ -38,6 +38,8 @@ CCharacter::CCharacter(CGameWorld *pWorld, CNetObj_PlayerInput LastInput) :
+ 	m_Input.m_TargetY = -1;
+ 
+ 	m_LatestPrevPrevInput = m_LatestPrevInput = m_LatestInput = m_PrevInput = m_SavedInput = m_Input;
++	m_BufferedNextWeaponPresses = 0;
++	m_BufferedPrevWeaponPresses = 0;
+ 
+ 	m_LastTimeCp = -1;
+ 	m_LastTimeCpBroadcasted = -1;
+@@ -72,6 +74,8 @@ bool CCharacter::Spawn(CPlayer *pPlayer, vec2 Pos)
+ 
+ 	mem_zero(&m_LatestPrevPrevInput, sizeof(m_LatestPrevPrevInput));
+ 	m_LatestPrevPrevInput.m_TargetY = -1;
++	m_BufferedNextWeaponPresses = 0;
++	m_BufferedPrevWeaponPresses = 0;
+ 	m_NumInputs = 0;
+ 	m_SpawnTick = Server()->Tick();
+ 	m_WeaponChangeTick = Server()->Tick();
+@@ -388,6 +392,10 @@ void CCharacter::HandleWeaponSwitch()
+ 	// select Weapon
+ 	int Next = CountInput(m_LatestPrevInput.m_NextWeapon, m_LatestInput.m_NextWeapon).m_Presses;
+ 	int Prev = CountInput(m_LatestPrevInput.m_PrevWeapon, m_LatestInput.m_PrevWeapon).m_Presses;
++	if(Next > 0 && Next < 128)
++		m_BufferedNextWeaponPresses = minimum(m_BufferedNextWeaponPresses + Next, 127);
++	if(Prev > 0 && Prev < 128)
++		m_BufferedPrevWeaponPresses = minimum(m_BufferedPrevWeaponPresses + Prev, 127);
+ 
+ 	if(Next < 128) // make sure we only try sane stuff
+ 	{
+@@ -420,6 +428,16 @@ void CCharacter::HandleWeaponSwitch()
+ 	DoWeaponSwitch();
+ }
+ 
++void CCharacter::ConsumeWeaponWheelInput(int *pNextPresses, int *pPrevPresses)
++{
++	if(pNextPresses)
++		*pNextPresses = m_BufferedNextWeaponPresses;
++	if(pPrevPresses)
++		*pPrevPresses = m_BufferedPrevWeaponPresses;
++	m_BufferedNextWeaponPresses = 0;
++	m_BufferedPrevWeaponPresses = 0;
++}
++
+ void CCharacter::FireWeapon()
+ {
+ 	if(m_ReloadTimer != 0)
+diff --git a/src/game/server/entities/character.h b/src/game/server/entities/character.h
+index c137a75..581550a 100644
+--- a/src/game/server/entities/character.h
++++ b/src/game/server/entities/character.h
+@@ -66,6 +66,7 @@ public:
+ 	void HandleWeapons();
+ 	void HandleNinja();
+ 	void HandleJetpack();
++	void ConsumeWeaponWheelInput(int *pNextPresses, int *pPrevPresses);
+ 
+ 	void OnPredictedInput(const CNetObj_PlayerInput *pNewInput);
+ 	void OnDirectInput(const CNetObj_PlayerInput *pNewInput);
+@@ -141,6 +142,8 @@ private:
+ 	CNetObj_PlayerInput m_LatestPrevPrevInput;
+ 	CNetObj_PlayerInput m_LatestPrevInput;
+ 	CNetObj_PlayerInput m_LatestInput;
++	int m_BufferedNextWeaponPresses;
++	int m_BufferedPrevWeaponPresses;
+ 
+ 	// input
+ 	CNetObj_PlayerInput m_PrevInput;
+@@ -244,6 +247,7 @@ public:
+ 	void SetLastAction(int LastAction) { m_LastAction = LastAction; }
+ 	int GetArmor() const { return m_Armor; }
+ 	void SetArmor(int Armor) { m_Armor = Armor; }
++	int GetInputDirection() const { return m_Input.m_Direction; }
+ 	CCharacterCore GetCore() { return m_Core; }
+ 	void SetCore(CCharacterCore Core) { m_Core = Core; }
+ 	const CCharacterCore *Core() const { return &m_Core; }
+diff --git a/src/game/server/entities/demolish_preview.cpp b/src/game/server/entities/demolish_preview.cpp
+index 5856c16..64c0748 100644
+--- a/src/game/server/entities/demolish_preview.cpp
++++ b/src/game/server/entities/demolish_preview.cpp
+@@ -1,6 +1,9 @@
+ #include "demolish_preview.h"  
+ #include "character.h" 
+ #include "builder_block.h"  
++#include "builder_seat.h"
++#include "builder_thruster.h"
++#include "builder_winch.h"
+ #include <game/server/gamecontext.h>  
+ #include <game/server/player.h>  
+ #include <game/server/gamemodes/builder.h>  
+@@ -8,7 +11,10 @@
+   
+ CDemolishPreview::CDemolishPreview(CGameWorld *pGameWorld, vec2 Pos, int OwnerId) :  
+     CPreviewableEntity(pGameWorld, CGameWorld::ENTTYPE_LASER, Pos, OwnerId, vec2(32, 32)),  
+-    m_pTargetBlock(nullptr)  
++    m_pTargetBlock(nullptr),
++    m_pTargetWinch(nullptr),
++    m_pTargetSeat(nullptr),
++    m_pTargetThruster(nullptr)
+ {  
+     // 设置拆除预览颜色为红色  
+     SetPreviewColor(0xFF0000);  
+@@ -34,11 +40,20 @@ bool CDemolishPreview::CanPlaceAt(vec2 Pos)
+         return false;  
+       
+     // 查找该位置是否有已放置的方块  
++    m_pTargetWinch = nullptr;
++    m_pTargetSeat = nullptr;
++    m_pTargetThruster = nullptr;
+     CBuilderBlock* pBlock = FindBlockAtPosition(GridPos);  
+     m_pTargetBlock = pBlock;  
++    if(!m_pTargetBlock)
++        m_pTargetWinch = FindWinchAtPosition(GridPos);
++    if(!m_pTargetBlock && !m_pTargetWinch)
++        m_pTargetSeat = FindSeatAtPosition(GridPos);
++    if(!m_pTargetBlock && !m_pTargetWinch && !m_pTargetSeat)
++        m_pTargetThruster = FindThrusterAtPosition(GridPos);
+       
+     // 只有在有方块的位置才能显示拆除预览  
+-    return pBlock != nullptr;  
++    return m_pTargetBlock != nullptr || m_pTargetWinch != nullptr || m_pTargetSeat != nullptr || m_pTargetThruster != nullptr;
+ }  
+   
+ void CDemolishPreview::OnPreviewUpdate(vec2 MousePos)  
+@@ -92,7 +107,48 @@ void CDemolishPreview::OnPlaced()
+ 
+         if(bShouldDestroy)
+             GameServer()->Collision()->SetDoorCollisionAt(m_Pos.x, m_Pos.y, TILE_AIR, 0, 0);
++
++        m_MarkedForDestroy = true;
+     }    
++    else if(m_pTargetWinch && m_pTargetWinch->IsPlaced() && !m_pTargetWinch->IsMarkedForDestroy())
++    {
++        vec2 WinchPos = m_pTargetWinch->GetAttachPos();
++        m_pTargetWinch->Reset();
++        m_pTargetWinch = nullptr;
++
++        CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
++        if(pController)
++            pController->OnBuilderBlockDemolished(m_OwnerId, WinchPos);
++        GameServer()->CreateHammerHit(WinchPos);
++        GameServer()->SendChatTarget(m_OwnerId, "已拆除铰轮");
++        m_MarkedForDestroy = true;
++    }
++    else if(m_pTargetSeat && m_pTargetSeat->IsPlaced() && !m_pTargetSeat->IsMarkedForDestroy())
++    {
++        vec2 SeatPos = m_pTargetSeat->GetAttachPos();
++        m_pTargetSeat->Reset();
++        m_pTargetSeat = nullptr;
++
++        CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
++        if(pController)
++            pController->OnBuilderBlockDemolished(m_OwnerId, SeatPos);
++        GameServer()->CreateHammerHit(SeatPos);
++        GameServer()->SendChatTarget(m_OwnerId, "已拆除驾驶座");
++        m_MarkedForDestroy = true;
++    }
++    else if(m_pTargetThruster && m_pTargetThruster->IsPlaced() && !m_pTargetThruster->IsMarkedForDestroy())
++    {
++        vec2 ThrusterPos = m_pTargetThruster->GetAttachPos();
++        m_pTargetThruster->Reset();
++        m_pTargetThruster = nullptr;
++
++        CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
++        if(pController)
++            pController->OnBuilderBlockDemolished(m_OwnerId, ThrusterPos);
++        GameServer()->CreateHammerHit(ThrusterPos);
++        GameServer()->SendChatTarget(m_OwnerId, "已拆除推进器");
++        m_MarkedForDestroy = true;
++    }
+ }
+   
+ CBuilderBlock* CDemolishPreview::FindBlockAtPosition(vec2 Pos)
+@@ -112,7 +168,61 @@ CBuilderBlock* CDemolishPreview::FindBlockAtPosition(vec2 Pos)
+ 
+     return nullptr;
+ }  
+-  
++
++CBuilderWinch* CDemolishPreview::FindWinchAtPosition(vec2 Pos)
++{
++    CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
++    for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
++        pEnt; pEnt = pEnt->TypeNext())
++    {
++        CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
++        if(!pWinch || !pWinch->IsPlaced() || pWinch->IsMarkedForDestroy())
++            continue;
++        if(distance(pWinch->GetAttachPos(), Pos) > 24.0f)
++            continue;
++        if(pController && !pController->IsBlockVisibleTo(pWinch->GetOwnerId(), m_OwnerId))
++            continue;
++        return pWinch;
++    }
++    return nullptr;
++}
++
++CBuilderSeat* CDemolishPreview::FindSeatAtPosition(vec2 Pos)
++{
++    CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
++    for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
++        pEnt; pEnt = pEnt->TypeNext())
++    {
++        CBuilderSeat *pSeat = dynamic_cast<CBuilderSeat *>(pEnt);
++        if(!pSeat || !pSeat->IsPlaced() || pSeat->IsMarkedForDestroy())
++            continue;
++        if(distance(pSeat->GetAttachPos(), Pos) > 24.0f)
++            continue;
++        if(pController && !pController->IsBlockVisibleTo(pSeat->GetOwnerId(), m_OwnerId))
++            continue;
++        return pSeat;
++    }
++    return nullptr;
++}
++
++CBuilderThruster* CDemolishPreview::FindThrusterAtPosition(vec2 Pos)
++{
++    CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
++    for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
++        pEnt; pEnt = pEnt->TypeNext())
++    {
++        CBuilderThruster *pThruster = dynamic_cast<CBuilderThruster *>(pEnt);
++        if(!pThruster || !pThruster->IsPlaced() || pThruster->IsMarkedForDestroy())
++            continue;
++        if(distance(pThruster->GetAttachPos(), Pos) > 24.0f)
++            continue;
++        if(pController && !pController->IsBlockVisibleTo(pThruster->GetOwnerId(), m_OwnerId))
++            continue;
++        return pThruster;
++    }
++    return nullptr;
++}
++
+ vec2 CDemolishPreview::SnapToGrid(vec2 Position) const  
+ {  
+     // 复用CBuilderBlock的网格对齐逻辑  
+diff --git a/src/game/server/entities/demolish_preview.h b/src/game/server/entities/demolish_preview.h
+index 6825b4b..16b32a9 100644
+--- a/src/game/server/entities/demolish_preview.h
++++ b/src/game/server/entities/demolish_preview.h
+@@ -7,6 +7,9 @@ class CDemolishPreview : public CPreviewableEntity
+ {  
+ private:  
+     class CBuilderBlock* m_pTargetBlock; // 当前瞄准的方块  
++    class CBuilderWinch* m_pTargetWinch;
++    class CBuilderSeat* m_pTargetSeat;
++    class CBuilderThruster* m_pTargetThruster;
+     void DrawDiagonalLasers(int SnappingClient); 
+   
+ public:  
+@@ -22,7 +25,10 @@ public:
+       
+     // 拆除相关方法  
+     CBuilderBlock* FindBlockAtPosition(vec2 Pos);  
++    CBuilderWinch* FindWinchAtPosition(vec2 Pos);
++    CBuilderSeat* FindSeatAtPosition(vec2 Pos);
++    CBuilderThruster* FindThrusterAtPosition(vec2 Pos);
+     vec2 SnapToGrid(vec2 Position) const;  
+ };  
+   
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/src/game/server/entities/flowing_freeze.cpp b/src/game/server/entities/flowing_freeze.cpp
+index 2bdbdc0..0b53d82 100644
+--- a/src/game/server/entities/flowing_freeze.cpp
++++ b/src/game/server/entities/flowing_freeze.cpp
+@@ -10,8 +10,9 @@
+ #include <algorithm>
+ #include <cmath>
+ 
+-static constexpr int FLOW_INTERVAL_TICKS = 20;
++static constexpr int FLOW_INTERVAL_TICKS = 35;
+ static constexpr int MAX_FLOW_LEVEL = 6;
++static constexpr float FREEZE_RADIUS = 22.0f;
+ 
+ CFlowingFreeze::CFlowingFreeze(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int Level, vec2 FlowDir) :
+ 	CEntity(pGameWorld, CGameWorld::ENTTYPE_FLAG, Pos, 16),
+@@ -21,8 +22,10 @@ CFlowingFreeze::CFlowingFreeze(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, in
+ 	m_FlowDir(length_squared(FlowDir) > 0.0001f ? normalize(FlowDir) : vec2(0.0f, 1.0f))
+ {
+ 	for(int i = 0; i < 4; i++)
+-		m_LaserIds[i] = Server()->SnapNewId();
+-	m_NextFlowTick = Server()->Tick() + FLOW_INTERVAL_TICKS;
++		m_LaserIds[i] = -1;
++	const int Gx = (int)floor(m_Pos.x / 32.0f);
++	const int Gy = (int)floor(m_Pos.y / 32.0f);
++	m_NextFlowTick = Server()->Tick() + FLOW_INTERVAL_TICKS + absolute((Gx * 17 + Gy * 31 + OwnerId * 13) % (FLOW_INTERVAL_TICKS / 2));
+ 	GameWorld()->InsertEntity(this);
+ }
+ 
+@@ -33,7 +36,19 @@ CFlowingFreeze::~CFlowingFreeze()
+ 		pController->UnregisterFlowingFreeze(this);
+ 
+ 	for(int Id : m_LaserIds)
+-		Server()->SnapFreeId(Id);
++	{
++		if(Id >= 0)
++			Server()->SnapFreeId(Id);
++	}
++}
++
++int CFlowingFreeze::EnsureLaserId(int Index)
++{
++	if(Index < 0 || Index >= 4)
++		return -1;
++	if(m_LaserIds[Index] < 0)
++		m_LaserIds[Index] = Server()->SnapNewId();
++	return m_LaserIds[Index];
+ }
+ 
+ void CFlowingFreeze::TryFlowTo(int Dx, int Dy, int Level)
+@@ -73,15 +88,17 @@ void CFlowingFreeze::Flow()
+ void CFlowingFreeze::FreezeCharacters()
+ {
+ 	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
++	CEntity *apEnts[MAX_CLIENTS];
++	const int Num = GameServer()->m_World.FindEntities(m_Pos, FREEZE_RADIUS, apEnts, MAX_CLIENTS, CGameWorld::ENTTYPE_CHARACTER);
+ 
+-	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+-		pChar; pChar = (CCharacter *)pChar->TypeNext())
++	for(int i = 0; i < Num; i++)
+ 	{
++		CCharacter *pChar = (CCharacter *)apEnts[i];
+ 		if(!pChar->IsAlive() || !pChar->GetPlayer())
+ 			continue;
+ 		if(pController && !pController->IsBlockVisibleTo(m_OwnerId, pChar->GetPlayer()->GetCid()))
+ 			continue;
+-		if(distance(pChar->GetPos(), m_Pos) < 22.0f)
++		if(distance(pChar->GetPos(), m_Pos) < FREEZE_RADIUS)
+ 			pChar->Freeze(3);
+ 	}
+ }
+@@ -101,11 +118,9 @@ void CFlowingFreeze::Snap(int SnappingClient)
+ 	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
+ 	if(pController && !pController->IsBlockVisibleTo(m_OwnerId, SnappingClient))
+ 		return;
+-	if(NetworkClipped(SnappingClient))
+-		return;
+ 
+ 	const int Version = GameServer()->GetClientVersion(SnappingClient);
+-	const int Color = 0xFF0000;
++	const int Color = 0xFF3030;
+ 	const int Gx = (int)floor(m_Pos.x / 32.0f);
+ 	const int Gy = (int)floor(m_Pos.y / 32.0f);
+ 
+@@ -128,9 +143,12 @@ void CFlowingFreeze::Snap(int SnappingClient)
+ 	auto BottomExposed = [&](int X, int Y) { return SameOwnerFreeze(X, Y) && !SameOwnerFreeze(X, Y + 1); };
+ 	auto LeftExposed = [&](int X, int Y) { return SameOwnerFreeze(X, Y) && !SameOwnerFreeze(X - 1, Y); };
+ 	auto RightExposed = [&](int X, int Y) { return SameOwnerFreeze(X, Y) && !SameOwnerFreeze(X + 1, Y); };
+-	auto SnapLine = [&](int LaserId, vec2 From, vec2 To) {
++	auto SnapLine = [&](int LaserSlot, vec2 From, vec2 To) {
+ 		if(NetworkClippedLine(SnappingClient, From, To))
+ 			return;
++		const int LaserId = EnsureLaserId(LaserSlot);
++		if(LaserId < 0)
++			return;
+ 		GameServer()->SnapLaserObject(
+ 			CSnapContext(Version, Server()->IsSixup(SnappingClient), SnappingClient),
+ 			LaserId,
+@@ -150,7 +168,7 @@ void CFlowingFreeze::Snap(int SnappingClient)
+ 			EndX++;
+ 		const vec2 From = Center(Gx, Gy) + vec2(-16.0f, TopOffset(Gx, Gy));
+ 		const vec2 To = Center(EndX, Gy) + vec2(16.0f, TopOffset(EndX, Gy));
+-		SnapLine(m_LaserIds[0], From, To);
++		SnapLine(0, From, To);
+ 	}
+ 
+ 	if(RightExposed(Gx, Gy) && !RightExposed(Gx, Gy - 1))
+@@ -160,7 +178,7 @@ void CFlowingFreeze::Snap(int SnappingClient)
+ 			EndY++;
+ 		const vec2 From = Center(Gx, Gy) + vec2(16.0f, TopOffset(Gx, Gy));
+ 		const vec2 To = Center(Gx, EndY) + vec2(16.0f, 16.0f);
+-		SnapLine(m_LaserIds[1], From, To);
++		SnapLine(1, From, To);
+ 	}
+ 
+ 	if(BottomExposed(Gx, Gy) && !BottomExposed(Gx - 1, Gy))
+@@ -170,7 +188,7 @@ void CFlowingFreeze::Snap(int SnappingClient)
+ 			EndX++;
+ 		const vec2 From = Center(Gx, Gy) + vec2(-16.0f, 16.0f);
+ 		const vec2 To = Center(EndX, Gy) + vec2(16.0f, 16.0f);
+-		SnapLine(m_LaserIds[2], From, To);
++		SnapLine(2, From, To);
+ 	}
+ 
+ 	if(LeftExposed(Gx, Gy) && !LeftExposed(Gx, Gy - 1))
+@@ -180,6 +198,6 @@ void CFlowingFreeze::Snap(int SnappingClient)
+ 			EndY++;
+ 		const vec2 From = Center(Gx, Gy) + vec2(-16.0f, TopOffset(Gx, Gy));
+ 		const vec2 To = Center(Gx, EndY) + vec2(-16.0f, 16.0f);
+-		SnapLine(m_LaserIds[3], From, To);
++		SnapLine(3, From, To);
+ 	}
+ }
+diff --git a/src/game/server/entities/flowing_freeze.h b/src/game/server/entities/flowing_freeze.h
+index b7ac967..0fbaf0e 100644
+--- a/src/game/server/entities/flowing_freeze.h
++++ b/src/game/server/entities/flowing_freeze.h
+@@ -11,6 +11,7 @@ class CFlowingFreeze : public CEntity
+ 	int m_LaserIds[4];
+ 	vec2 m_FlowDir;
+ 
++	int EnsureLaserId(int Index);
+ 	void Flow();
+ 	void TryFlowTo(int Dx, int Dy, int Level);
+ 	void FreezeCharacters();
+diff --git a/src/game/server/entities/physical_block.cpp b/src/game/server/entities/physical_block.cpp
+index 41f69fc..1c7adc1 100644
+--- a/src/game/server/entities/physical_block.cpp
++++ b/src/game/server/entities/physical_block.cpp
+@@ -107,6 +107,22 @@ void CPhysicalBlock::ApplyRopeForce(vec2 LocalAnchor, vec2 Force)
+ 	ApplyImpulse(Force, LocalAnchorToWorld(LocalAnchor));
+ }
+ 
++void CPhysicalBlock::ApplyThrusterForce(vec2 LocalAnchor, vec2 Direction, float ForceScale)
++{
++	if(ForceScale <= 0.0f || length_squared(Direction) <= 0.0001f)
++		return;
++	Direction = normalize(Direction);
++	const float TargetSpeed = 24.0f * ForceScale;
++	const float CurrentSpeed = dot(Direction, m_Vel);
++	const float SpeedLeft = TargetSpeed - CurrentSpeed;
++	if(SpeedLeft <= 0.0f)
++		return;
++	const float BaseImpulse = 0.34f * ForceScale;
++	const float StartupBoost = absolute(CurrentSpeed) < 2.0f ? 0.12f * ForceScale : 0.0f;
++	const float Impulse = minimum(BaseImpulse + StartupBoost, SpeedLeft);
++	ApplyImpulse(Direction * Impulse, LocalAnchorToWorld(LocalAnchor));
++}
++
+ void CPhysicalBlock::InitializeShape(const std::vector<vec2> &vLocalCells)
+ {
+ 	m_vLocalCells.clear();
+@@ -1073,9 +1089,11 @@ void CPhysicalBlock::ApplyFlowingFreezeForces()
+ 			return true;
+ 		}
+ 
+-		const vec2 Pos(Gx * 32.0f + 16.0f, Gy * 32.0f + 16.0f);
+-		const int Tile = Collision()->GetCollisionAt(Pos.x, Pos.y);
+-		if(Tile == TILE_FREEZE || Tile == TILE_DFREEZE || Tile == TILE_LFREEZE)
++		const int MapIndex = Collision()->GetPureMapIndex(Gx * 32.0f + 16.0f, Gy * 32.0f + 16.0f);
++		const int GameTile = Collision()->GetTileIndex(MapIndex);
++		const int FrontTile = Collision()->GetFrontTileIndex(MapIndex);
++		if(GameTile == TILE_FREEZE || GameTile == TILE_DFREEZE || GameTile == TILE_LFREEZE ||
++			FrontTile == TILE_FREEZE || FrontTile == TILE_DFREEZE || FrontTile == TILE_LFREEZE)
+ 		{
+ 			if(pFlowDir)
+ 				*pFlowDir = vec2(0.0f, 0.0f);
+diff --git a/src/game/server/entities/physical_block.h b/src/game/server/entities/physical_block.h
+index e42f673..92e7e25 100644
+--- a/src/game/server/entities/physical_block.h
++++ b/src/game/server/entities/physical_block.h
+@@ -91,6 +91,7 @@ public:
+ 	vec2 WorldToLocalAnchor(vec2 Pos) const;
+ 	vec2 LocalAnchorToWorld(vec2 Local) const;
+ 	void ApplyRopeForce(vec2 LocalAnchor, vec2 Force);
++	void ApplyThrusterForce(vec2 LocalAnchor, vec2 Direction, float ForceScale);
+ };
+ 
+ #endif // GAME_SERVER_ENTITIES_PHYSICAL_BLOCK_H
+diff --git a/src/game/server/entities/physical_tool_selector.cpp b/src/game/server/entities/physical_tool_selector.cpp
+index f2577af..5703f2a 100644
+--- a/src/game/server/entities/physical_tool_selector.cpp
++++ b/src/game/server/entities/physical_tool_selector.cpp
+@@ -6,11 +6,14 @@
+ #include <game/server/gamemodes/builder.h>
+ #include <game/server/player.h>
+ 
++#include <cmath>
++
+ CPhysicalToolSelector::CPhysicalToolSelector(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int Tool) :
+ 	CPreviewableEntity(pGameWorld, CGameWorld::ENTTYPE_PICKUP, Pos, OwnerId, vec2(64.0f, 64.0f)),
+ 	m_IsHovered(false),
+ 	m_LastFireState(false),
+-	m_Tool(Tool)
++	m_Tool(Tool),
++	m_BasePos(Pos)
+ {
+ 	if(m_Tool < 0 || m_Tool >= NUM_PHYSICALTOOLS)
+ 		m_Tool = PHYSICALTOOL_WINCH;
+@@ -41,6 +44,9 @@ void CPhysicalToolSelector::Tick()
+ 	if(!pPlayer || !pPlayer->GetCharacter())
+ 		return;
+ 
++	const float t = Server()->Tick() / (float)Server()->TickSpeed();
++	m_Pos = m_BasePos + vec2(0.0f, sinf(t * 4.0f) * 6.0f);
++
+ 	const vec2 MousePos = CalculateMouseWorldPosition(pPlayer->GetCharacter());
+ 	const bool WasHovered = m_IsHovered;
+ 	m_IsHovered = IsMouseOverEntity(MousePos);
+@@ -67,18 +73,75 @@ void CPhysicalToolSelector::Snap(int SnappingClient)
+ {
+ 	if(NetworkClipped(SnappingClient) || SnappingClient != m_OwnerId)
+ 		return;
+-	DrawWinchIcon(SnappingClient);
++	if(m_Tool == PHYSICALTOOL_SEAT)
++		DrawSeatIcon(SnappingClient);
++	else if(m_Tool == PHYSICALTOOL_THRUSTER)
++		DrawThrusterIcon(SnappingClient);
++	else
++		DrawWinchIcon(SnappingClient);
+ }
+ 
+ void CPhysicalToolSelector::DrawWinchIcon(int SnappingClient)
+ {
+-	EnsureLaserIds(3);
++	EnsureLaserIds(6);
+ 
+ 	const int Ver = GameServer()->GetClientVersion(SnappingClient);
+ 	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
+ 	const int Color = m_IsHovered ? 0xFFFFFF : 0xD0D0D0;
++	const float Time = Server()->Tick() / (float)Server()->TickSpeed();
++	const float TwoPi = 6.28318530718f;
++
++	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[0], m_Pos, m_Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
++	for(int i = 0; i < 5; i++)
++	{
++		const float Angle = Time * 2.8f + i * TwoPi / 5.0f;
++		const vec2 Radial = vec2(cosf(Angle), sinf(Angle));
++		const vec2 Tangent = vec2(-Radial.y, Radial.x);
++		const vec2 PelletPos = m_Pos + Radial * 23.0f;
++		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[1 + i], PelletPos, PelletPos + Tangent,
++			Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
++	}
++}
++
++void CPhysicalToolSelector::DrawSeatIcon(int SnappingClient)
++{
++	EnsureLaserIds(2);
++
++	const int Ver = GameServer()->GetClientVersion(SnappingClient);
++	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
++	const int Color = m_IsHovered ? 0xFFFFFF : 0x66CCFF;
+ 
+-	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[0], m_Pos, m_Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_DOOR, 0, Color);
+-	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[1], m_Pos, m_Pos + vec2(0.0f, 18.0f), Server()->Tick(), -1, LASERTYPE_DOOR, 0, Color);
+-	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[2], m_Pos + vec2(-24.0f, 28.0f), m_Pos + vec2(24.0f, 28.0f), Server()->Tick(), -1, LASERTYPE_DOOR, 0, Color);
++	const vec2 SeatJoint = m_Pos + vec2(-14.0f, 13.0f);
++	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[0], SeatJoint, m_Pos + vec2(18.0f, 13.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
++	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[1], SeatJoint, m_Pos + vec2(-25.0f, -18.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
++}
++
++void CPhysicalToolSelector::DrawThrusterIcon(int SnappingClient)
++{
++	EnsureLaserIds(8);
++
++	const int Ver = GameServer()->GetClientVersion(SnappingClient);
++	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
++	const int Color = m_IsHovered ? 0xFFFFFF : 0xFFCC66;
++
++	const vec2 LongA = m_Pos + vec2(-22.0f, -16.0f);
++	const vec2 LongB = m_Pos + vec2(-22.0f, 16.0f);
++	const vec2 ShortA = m_Pos + vec2(18.0f, -8.0f);
++	const vec2 ShortB = m_Pos + vec2(18.0f, 8.0f);
++	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[0], LongA, LongB, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
++	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[1], LongA, ShortA, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
++	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[2], LongB, ShortB, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
++	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[3], ShortA, ShortB, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
++
++	const vec2 Corners[] = {LongA, LongB, ShortB, ShortA};
++	for(int i = 0; i < 4; i++)
++	{
++		vec2 CornerDir = Corners[i] - m_Pos;
++		if(length_squared(CornerDir) > 0.0001f)
++			CornerDir = normalize(CornerDir);
++		else
++			CornerDir = vec2(1.0f, 0.0f);
++		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4 + i], Corners[i], Corners[i] + CornerDir,
++			Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
++	}
+ }
+diff --git a/src/game/server/entities/physical_tool_selector.h b/src/game/server/entities/physical_tool_selector.h
+index 8065b16..0327cfa 100644
+--- a/src/game/server/entities/physical_tool_selector.h
++++ b/src/game/server/entities/physical_tool_selector.h
+@@ -10,10 +10,13 @@ class CPhysicalToolSelector : public CPreviewableEntity
+ 	bool m_IsHovered;
+ 	bool m_LastFireState;
+ 	int m_Tool;
++	vec2 m_BasePos;
+ 	std::vector<int> m_vLaserIds;
+ 
+ 	void EnsureLaserIds(int Count);
+ 	void DrawWinchIcon(int SnappingClient);
++	void DrawSeatIcon(int SnappingClient);
++	void DrawThrusterIcon(int SnappingClient);
+ 
+ public:
+ 	CPhysicalToolSelector(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int Tool);
+diff --git a/src/game/server/gamemodes/builder.cpp b/src/game/server/gamemodes/builder.cpp
+index 1bf62d9..d528938 100644
+--- a/src/game/server/gamemodes/builder.cpp
++++ b/src/game/server/gamemodes/builder.cpp
+@@ -11,6 +11,8 @@
+ #include <game/version.h>  
+ #include "../entities/builder_block.h"  
+ #include "../entities/builder_rope.h"
++#include "../entities/builder_seat.h"
++#include "../entities/builder_thruster.h"
+ #include "../entities/builder_winch.h"
+ #include "../entities/demolish_preview.h"
+ #include "../entities/flowing_freeze.h"
+@@ -27,6 +29,28 @@
+   
+ #define GAME_TYPE_NAME "Builder"  
+ #define TEST_TYPE_NAME "TestBuilder"  
++
++static vec2 ClosestCardinalDirection(vec2 Target)
++{
++	if(length_squared(Target) <= 0.0001f)
++		return vec2(-1.0f, 0.0f);
++	if(absolute(Target.x) >= absolute(Target.y))
++		return vec2(Target.x >= 0.0f ? 1.0f : -1.0f, 0.0f);
++	return vec2(0.0f, Target.y >= 0.0f ? 1.0f : -1.0f);
++}
++
++static const char *CardinalDirectionName(vec2 Dir)
++{
++	if(Dir.x < -0.5f)
++		return "左";
++	if(Dir.x > 0.5f)
++		return "右";
++	if(Dir.y < -0.5f)
++		return "上";
++	if(Dir.y > 0.5f)
++		return "下";
++	return "左";
++}
+   
+ static void ConRemain(IConsole::IResult *pResult, void *pUserData)
+ {
+@@ -100,6 +124,14 @@ CGameControllerBuilder::CGameControllerBuilder(class CGameContext *pGameServer)
+ 		m_aPlayerRopeStyle[i] = ROPESTYLE_FREEZE;
+ 		m_apPlayerOperatingWinch[i] = nullptr;
+ 		m_aPlayerPhysicalTool[i] = PHYSICALTOOL_WINCH;
++		m_apPlayerDrivingSeat[i] = nullptr;
++		m_apPlayerOperatingThruster[i] = nullptr;
++		m_aPlayerDrivingSeatMode[i] = DRIVINGSEAT_NONE;
++		m_aPlayerDrivingSeatSelectedIndex[i] = 0;
++		m_aPlayerPrevHookInput[i] = 0;
++		m_aPlayerPrevJumpInput[i] = 0;
++		m_aPlayerThrusterDirection[i] = vec2(-1.0f, 0.0f);
++		m_aPlayerPendingThrusterDirection[i] = vec2(-1.0f, 0.0f);
+ 		for(int j = 0; j < 3; j++) m_aPlayerStageLaserIds[i][j] = -1;
+ 
+     }  
+@@ -128,6 +160,10 @@ CGameControllerBuilder::~CGameControllerBuilder()
+     m_OrphanedDoors.clear();
+     m_BlockGrid.clear();
+     m_FlowingFreezeGrid.clear();
++    m_SeatWinchConnections.clear();
++    m_WinchSeatConnection.clear();
++    m_SeatThrusterConnections.clear();
++    m_ThrusterSeatConnection.clear();
+ }
+   
+ void CGameControllerBuilder::OnCharacterSpawn(class CCharacter *pChr)  
+@@ -150,6 +186,11 @@ void CGameControllerBuilder::OnCharacterSpawn(class CCharacter *pChr)
+         m_aPlayerHasRopeAnchor[ClientId] = false;
+         m_apPlayerOperatingWinch[ClientId] = nullptr;
+         m_aPlayerPhysicalTool[ClientId] = PHYSICALTOOL_WINCH;
++        m_apPlayerOperatingThruster[ClientId] = nullptr;
++        LeaveDrivingSeat(ClientId, false);
++        m_aPlayerPrevHookInput[ClientId] = 0;
++        m_aPlayerPrevJumpInput[ClientId] = 0;
++        m_aPlayerPendingThrusterDirection[ClientId] = m_aPlayerThrusterDirection[ClientId];
+ 	    m_aPlayerBroadcastTick[ClientId] = 0;  
+         m_aPlayerSelectionExitTick[ClientId] = 0;
+           
+@@ -180,6 +221,14 @@ void CGameControllerBuilder::OnPlayerConnect(class CPlayer *pPlayer)
+     m_aPlayerRopeStyle[ClientId] = ROPESTYLE_FREEZE;
+     m_apPlayerOperatingWinch[ClientId] = nullptr;
+     m_aPlayerPhysicalTool[ClientId] = PHYSICALTOOL_WINCH;
++    m_apPlayerDrivingSeat[ClientId] = nullptr;
++    m_apPlayerOperatingThruster[ClientId] = nullptr;
++    m_aPlayerDrivingSeatMode[ClientId] = DRIVINGSEAT_NONE;
++    m_aPlayerDrivingSeatSelectedIndex[ClientId] = 0;
++    m_aPlayerPrevHookInput[ClientId] = 0;
++    m_aPlayerPrevJumpInput[ClientId] = 0;
++    m_aPlayerThrusterDirection[ClientId] = vec2(-1.0f, 0.0f);
++    m_aPlayerPendingThrusterDirection[ClientId] = vec2(-1.0f, 0.0f);
+       
+     // 发送欢迎消息   
+ }  
+@@ -199,6 +248,8 @@ void CGameControllerBuilder::OnPlayerDisconnect(class CPlayer *pPlayer, const ch
+     m_aPlayerHasRopeAnchor[ClientId] = false;
+     m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
+     m_apPlayerOperatingWinch[ClientId] = nullptr;
++    m_apPlayerOperatingThruster[ClientId] = nullptr;
++    LeaveDrivingSeat(ClientId, false);
+     m_aPlayerBroadcastTick[ClientId] = 0;
+     m_aPlayerSelectionExitTick[ClientId] = 0;
+     m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
+@@ -276,10 +327,18 @@ void CGameControllerBuilder::Tick()
+             continue;  
+         if(!AreBuildToolsEnabled(i))
+         {
++        	if(IsDrivingSeatActive(i))
++        		LeaveDrivingSeat(i);
+         	ForceDisableBuildTools(i);
+         	m_aPlayerLastWeapon[i] = pChr->GetActiveWeapon();
+         	continue;
+         }
++        if(IsDrivingSeatActive(i))
++        {
++        	TickDrivingSeat(i, pChr);
++        	HandlePlayerBroadcast(i);
++        	continue;
++        }
+         int Stage = m_aPlayerSelectionStage[i];
+         if(Stage != SELECTSTAGE_NONE)
+         {
+@@ -349,14 +408,14 @@ void CGameControllerBuilder::Tick()
+ 				int PrevWheel = (int)(unsigned char)pChr->GetCore().m_Input.m_PrevWeapon;
+ 				int NextPresses = (NextWheel - m_aPlayerPrevNextWeapon[i] + 256) % 256;
+ 				int PrevPresses = (PrevWheel - m_aPlayerPrevPrevWeapon[i] + 256) % 256;
+-				float NewLength = pRope->GetRestLength();
++				float NewScale = pRope->GetRestScale();
+ 				if(NextPresses > 0 && NextPresses < 128)
+-					NewLength += NextPresses * 16.0f;
++					NewScale += NextPresses * 0.05f;
+ 				if(PrevPresses > 0 && PrevPresses < 128)
+-					NewLength -= PrevPresses * 16.0f;
+-				if(NewLength != pRope->GetRestLength())
++					NewScale -= PrevPresses * 0.05f;
++				if(NewScale != pRope->GetRestScale())
+ 				{
+-					pRope->SetRestLength(NewLength);
++					pRope->SetRestScale(NewScale);
+ 					SendImmediateBroadcast(i);
+ 				}
+ 				m_aPlayerPrevNextWeapon[i] = NextWheel;
+@@ -375,6 +434,26 @@ void CGameControllerBuilder::Tick()
+ 		{
+ 			// Tool selectors handle hover/click themselves while this stage locks movement.
+ 		}
++		else if(Stage == SELECTSTAGE_THRUSTER_DIRECTION)
++		{
++			vec2 MouseTarget = vec2(pChr->GetCore().m_Input.m_TargetX, pChr->GetCore().m_Input.m_TargetY);
++			vec2 NewDir = ClosestCardinalDirection(MouseTarget);
++			if(NewDir != m_aPlayerPendingThrusterDirection[i])
++			{
++				m_aPlayerPendingThrusterDirection[i] = NewDir;
++				SendImmediateBroadcast(i);
++			}
++			if((pChr->GetCore().m_Input.m_Fire & 1) &&
++				Server()->Tick() - m_aPlayerSelectionExitTick[i] > Server()->TickSpeed() / 3)
++			{
++				m_aPlayerThrusterDirection[i] = m_aPlayerPendingThrusterDirection[i];
++				m_aPlayerSelectionStage[i] = SELECTSTAGE_NONE;
++				m_aPlayerSuppressPlacementUntilFireRelease[i] = true;
++				ClearPlayerPreviewEntities(i);
++				CreatePhysicalToolPreview(i);
++				SendImmediateBroadcast(i);
++			}
++		}
+         }
+         else if(m_aPlayerSuppressPlacementUntilFireRelease[i] && !(pChr->GetCore().m_Input.m_Fire & 1))
+         {
+@@ -557,6 +636,16 @@ void CGameControllerBuilder::CreatePhysicalToolPreview(int ClientId)
+ 		CBuilderWinch *pWinch = new CBuilderWinch(&GameServer()->m_World, pPlayer->GetCharacter()->GetPos(), ClientId, true);
+ 		m_vpPlayerPreviewEntities[ClientId].push_back(pWinch);
+ 	}
++	else if(m_aPlayerPhysicalTool[ClientId] == PHYSICALTOOL_SEAT)
++	{
++		CBuilderSeat *pSeat = new CBuilderSeat(&GameServer()->m_World, pPlayer->GetCharacter()->GetPos(), ClientId, true);
++		m_vpPlayerPreviewEntities[ClientId].push_back(pSeat);
++	}
++	else if(m_aPlayerPhysicalTool[ClientId] == PHYSICALTOOL_THRUSTER)
++	{
++		CBuilderThruster *pThruster = new CBuilderThruster(&GameServer()->m_World, pPlayer->GetCharacter()->GetPos(), ClientId, m_aPlayerThrusterDirection[ClientId], true);
++		m_vpPlayerPreviewEntities[ClientId].push_back(pThruster);
++	}
+ }
+   
+ void CGameControllerBuilder::ClearPlayerPreviewEntities(int ClientId)
+@@ -603,6 +692,13 @@ bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Dir
+ {
+ 	if(!pChr || !pChr->GetPlayer())
+ 		return false;
++	const int ClientId = pChr->GetPlayer()->GetCid();
++	if(IsDrivingSeatActive(ClientId))
++	{
++		if(Weapon == WEAPON_GRENADE)
++			return HandleDrivingSeatFire(ClientId);
++		return true;
++	}
+ 	if(Weapon == WEAPON_SHOTGUN)
+ 		return HandleRopeToolFire(pChr, Direction, ProjStartPos);
+ 	if(Weapon == WEAPON_HAMMER && HandleRopeHammerFire(pChr, Direction, ProjStartPos))
+@@ -612,7 +708,6 @@ bool CGameControllerBuilder::OnWeaponFire(CCharacter *pChr, int Weapon, vec2 Dir
+ 	if(Weapon != WEAPON_LASER)
+ 		return false;
+ 
+-	const int ClientId = pChr->GetPlayer()->GetCid();
+ 	const float LaserReach = pChr->Tuning()->m_LaserReach;
+ 	vec2 To = ProjStartPos + Direction * LaserReach;
+ 
+@@ -674,33 +769,97 @@ bool CGameControllerBuilder::GetRopeAimTargetFromCharacter(CCharacter *pChr, SBu
+ 	SBuilderRopeAnchor BestAnchor;
+ 	char aBestLabel[32] = "";
+ 
++	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
++		pEnt; pEnt = pEnt->TypeNext())
++	{
++		CBuilderSeat *pSeat = dynamic_cast<CBuilderSeat *>(pEnt);
++		if(pSeat && !pSeat->IsMarkedForDestroy() && pSeat->IsPlaced() && IsBlockVisibleTo(pSeat->GetOwnerId(), ClientId))
++		{
++			vec2 Hit;
++			if(pSeat->IntersectSegment(From, To, &Hit))
++			{
++				vec2 CollisionPos;
++				vec2 BeforeCollisionPos;
++				if(!(GameServer()->Collision()->IntersectLine(From, Hit, &CollisionPos, &BeforeCollisionPos) &&
++					distance(From, CollisionPos) + 4.0f < distance(From, Hit)))
++				{
++					const float Dist = distance(From, Hit);
++					if(Dist < BestDist)
++					{
++						BestDist = Dist;
++						BestAnchor = SBuilderRopeAnchor();
++						BestAnchor.m_Type = ERopeAnchorType::DRIVING_SEAT;
++						BestAnchor.m_Pos = Hit;
++						BestAnchor.m_pSeat = pSeat;
++						BestAnchor.m_BlockOwner = pSeat->GetOwnerId();
++						str_copy(aBestLabel, "驾驶座");
++						Found = true;
++					}
++				}
++			}
++		}
++	}
++
+ 	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+ 		pEnt; pEnt = pEnt->TypeNext())
+ 	{
+ 		CBuilderWinch *pWinch = dynamic_cast<CBuilderWinch *>(pEnt);
+-		if(!pWinch || pWinch->IsMarkedForDestroy() || !pWinch->CanBindRope())
+-			continue;
+-		if(!IsBlockVisibleTo(pWinch->GetOwnerId(), ClientId))
+-			continue;
+-		vec2 Hit;
+-		if(!pWinch->IntersectSegment(From, To, &Hit))
+-			continue;
+-		vec2 CollisionPos;
+-		vec2 BeforeCollisionPos;
+-		if(GameServer()->Collision()->IntersectLine(From, Hit, &CollisionPos, &BeforeCollisionPos) &&
+-			distance(From, CollisionPos) + 4.0f < distance(From, Hit))
+-			continue;
+-		const float Dist = distance(From, Hit);
+-		if(Dist >= BestDist)
+-			continue;
+-		BestDist = Dist;
+-		BestAnchor = SBuilderRopeAnchor();
+-		BestAnchor.m_Type = ERopeAnchorType::WINCH;
+-		BestAnchor.m_Pos = Hit;
+-		BestAnchor.m_pWinch = pWinch;
+-		BestAnchor.m_BlockOwner = pWinch->GetOwnerId();
+-		str_copy(aBestLabel, "铰轮");
+-		Found = true;
++		if(pWinch && !pWinch->IsMarkedForDestroy() && IsBlockVisibleTo(pWinch->GetOwnerId(), ClientId))
++		{
++			vec2 Hit;
++			if(pWinch->IntersectSegment(From, To, &Hit))
++			{
++				vec2 CollisionPos;
++				vec2 BeforeCollisionPos;
++				if(!(GameServer()->Collision()->IntersectLine(From, Hit, &CollisionPos, &BeforeCollisionPos) &&
++					distance(From, CollisionPos) + 4.0f < distance(From, Hit)))
++				{
++					const float Dist = distance(From, Hit);
++					if(Dist < BestDist)
++					{
++						BestDist = Dist;
++						BestAnchor = SBuilderRopeAnchor();
++						BestAnchor.m_Type = ERopeAnchorType::WINCH;
++						BestAnchor.m_Pos = Hit;
++						BestAnchor.m_pWinch = pWinch;
++						BestAnchor.m_BlockOwner = pWinch->GetOwnerId();
++						str_copy(aBestLabel, "铰轮");
++						Found = true;
++					}
++				}
++			}
++		}
++
++	}
++	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
++		pEnt; pEnt = pEnt->TypeNext())
++	{
++		CBuilderThruster *pThruster = dynamic_cast<CBuilderThruster *>(pEnt);
++		if(pThruster && !pThruster->IsMarkedForDestroy() && pThruster->IsPlaced() && IsBlockVisibleTo(pThruster->GetOwnerId(), ClientId))
++		{
++			vec2 Hit;
++			if(pThruster->IntersectSegment(From, To, &Hit))
++			{
++				vec2 CollisionPos;
++				vec2 BeforeCollisionPos;
++				if(!(GameServer()->Collision()->IntersectLine(From, Hit, &CollisionPos, &BeforeCollisionPos) &&
++					distance(From, CollisionPos) + 4.0f < distance(From, Hit)))
++				{
++					const float Dist = distance(From, Hit);
++					if(Dist < BestDist)
++					{
++						BestDist = Dist;
++						BestAnchor = SBuilderRopeAnchor();
++						BestAnchor.m_Type = ERopeAnchorType::THRUSTER;
++						BestAnchor.m_Pos = Hit;
++						BestAnchor.m_pThruster = pThruster;
++						BestAnchor.m_BlockOwner = pThruster->GetOwnerId();
++						str_copy(aBestLabel, "推进器");
++						Found = true;
++					}
++				}
++			}
++		}
+ 	}
+ 	if(Found)
+ 	{
+@@ -831,6 +990,62 @@ bool CGameControllerBuilder::HandleRopeToolFire(CCharacter *pChr, vec2 Direction
+ 		return true;
+ 	}
+ 
++	const bool AnchorAIsSeat = AnchorA.m_Type == ERopeAnchorType::DRIVING_SEAT;
++	const bool AnchorBIsSeat = Anchor.m_Type == ERopeAnchorType::DRIVING_SEAT;
++	if(AnchorAIsSeat || AnchorBIsSeat)
++	{
++		m_aPlayerHasRopeAnchor[ClientId] = false;
++		CBuilderSeat *pSeat = AnchorAIsSeat ? AnchorA.m_pSeat : Anchor.m_pSeat;
++		SBuilderRopeAnchor SuiteAnchor = AnchorAIsSeat ? Anchor : AnchorA;
++		if(AnchorAIsSeat && AnchorBIsSeat)
++		{
++			GameServer()->SendChatTarget(ClientId, "驾驶座不能连接驾驶座");
++		}
++		else if(SuiteAnchor.m_Type == ERopeAnchorType::WINCH && SuiteAnchor.m_pWinch)
++		{
++			if(ConnectSeatToWinch(ClientId, pSeat, SuiteAnchor.m_pWinch))
++			{
++				GameServer()->CreateHammerHit(PosA, pChr->TeamMask());
++				GameServer()->CreateHammerHit(PosB, pChr->TeamMask());
++				GameServer()->SendChatTarget(ClientId, "驾驶座已连接铰轮");
++			}
++		}
++		else if(SuiteAnchor.m_Type == ERopeAnchorType::THRUSTER && SuiteAnchor.m_pThruster)
++		{
++			if(ConnectSeatToThruster(ClientId, pSeat, SuiteAnchor.m_pThruster))
++			{
++				GameServer()->CreateHammerHit(PosA, pChr->TeamMask());
++				GameServer()->CreateHammerHit(PosB, pChr->TeamMask());
++				GameServer()->SendChatTarget(ClientId, "驾驶座已连接推进器");
++			}
++		}
++		else
++		{
++			GameServer()->SendChatTarget(ClientId, "驾驶座只能连接物理套件");
++		}
++		GameServer()->CreateSound(pChr->GetPos(), SOUND_SHOTGUN_FIRE, pChr->TeamMask());
++		SendImmediateBroadcast(ClientId);
++		return true;
++	}
++	if(AnchorA.m_Type == ERopeAnchorType::THRUSTER || Anchor.m_Type == ERopeAnchorType::THRUSTER)
++	{
++		m_aPlayerHasRopeAnchor[ClientId] = false;
++		GameServer()->SendChatTarget(ClientId, "推进器只能连接驾驶座");
++		GameServer()->CreateSound(pChr->GetPos(), SOUND_SHOTGUN_FIRE, pChr->TeamMask());
++		SendImmediateBroadcast(ClientId);
++		return true;
++	}
++
++	if((AnchorA.m_Type == ERopeAnchorType::WINCH && AnchorA.m_pWinch && !AnchorA.m_pWinch->CanBindRope()) ||
++		(Anchor.m_Type == ERopeAnchorType::WINCH && Anchor.m_pWinch && !Anchor.m_pWinch->CanBindRope()))
++	{
++		m_aPlayerHasRopeAnchor[ClientId] = false;
++		GameServer()->SendChatTarget(ClientId, "该铰轮已有物理绳索，不能再接普通绳索");
++		GameServer()->CreateSound(pChr->GetPos(), SOUND_SHOTGUN_FIRE, pChr->TeamMask());
++		SendImmediateBroadcast(ClientId);
++		return true;
++	}
++
+ 	if(WouldRopeStartEmbedded(AnchorA, Anchor))
+ 	{
+ 		m_aPlayerHasRopeAnchor[ClientId] = false;
+@@ -905,6 +1120,12 @@ bool CGameControllerBuilder::HandlePhysicalToolFire(CCharacter *pChr, vec2 Direc
+ 	if(m_aPlayerSelectionStage[ClientId] != SELECTSTAGE_NONE || m_aPlayerSuppressPlacementUntilFireRelease[ClientId])
+ 		return true;
+ 
++	if(CBuilderSeat *pSeat = FindUsableSeatNear(ClientId, pChr->GetPos()))
++	{
++		EnterDrivingSeat(ClientId, pSeat);
++		return true;
++	}
++
+ 	if(CBuilderWinch *pWinch = FindUsableWinchNear(ClientId, pChr->GetPos()))
+ 	{
+ 		ClearPlayerPreviewEntities(ClientId);
+@@ -1008,6 +1229,511 @@ void CGameControllerBuilder::AttachNearbyWinchesToPhysicalBlock(int ClientId, co
+ 	}
+ }
+ 
++CBuilderSeat *CGameControllerBuilder::FindUsableSeatNear(int ClientId, vec2 Pos, bool RequireAttached)
++{
++	CBuilderSeat *pBest = nullptr;
++	float BestDistSq = 72.0f * 72.0f;
++	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
++		pEnt; pEnt = pEnt->TypeNext())
++	{
++		CBuilderSeat *pSeat = dynamic_cast<CBuilderSeat *>(pEnt);
++		if(!pSeat || pSeat->IsMarkedForDestroy() || !pSeat->IsPlaced())
++			continue;
++		if(RequireAttached && !pSeat->IsAttachedToPhysicalBlock())
++			continue;
++		if(pSeat->IsOccupied())
++			continue;
++		if(!IsBlockVisibleTo(pSeat->GetOwnerId(), ClientId))
++			continue;
++		const float DistSq = length_squared(Pos - pSeat->GetSeatPos());
++		if(DistSq >= BestDistSq)
++			continue;
++		BestDistSq = DistSq;
++		pBest = pSeat;
++	}
++	return pBest;
++}
++
++void CGameControllerBuilder::AttachNearbySeatsToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, CPhysicalBlock *pPhysicalBlock)
++{
++	if(!pPhysicalBlock)
++		return;
++	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
++		pEnt; pEnt = pEnt->TypeNext())
++	{
++		CBuilderSeat *pSeat = dynamic_cast<CBuilderSeat *>(pEnt);
++		if(!pSeat || pSeat->IsMarkedForDestroy() || pSeat->IsAttachedToPhysicalBlock())
++			continue;
++		if(pSeat->GetOwnerId() != pPhysicalBlock->GetOwnerId())
++			continue;
++		if(!IsBlockVisibleTo(pSeat->GetOwnerId(), ClientId))
++			continue;
++		for(CBuilderBlock *pGroupBlock : Group)
++		{
++			if(!pGroupBlock)
++				continue;
++			if(length_squared(pSeat->GetAttachPos() - pGroupBlock->GetPos()) <= 48.0f * 48.0f)
++			{
++				pSeat->AttachToPhysicalBlock(pPhysicalBlock);
++				break;
++			}
++		}
++	}
++}
++
++void CGameControllerBuilder::AttachNearbyThrustersToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, CPhysicalBlock *pPhysicalBlock)
++{
++	if(!pPhysicalBlock)
++		return;
++	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
++		pEnt; pEnt = pEnt->TypeNext())
++	{
++		CBuilderThruster *pThruster = dynamic_cast<CBuilderThruster *>(pEnt);
++		if(!pThruster || pThruster->IsMarkedForDestroy() || pThruster->IsAttachedToPhysicalBlock())
++			continue;
++		if(pThruster->GetOwnerId() != pPhysicalBlock->GetOwnerId())
++			continue;
++		if(!IsBlockVisibleTo(pThruster->GetOwnerId(), ClientId))
++			continue;
++		for(CBuilderBlock *pGroupBlock : Group)
++		{
++			if(!pGroupBlock)
++				continue;
++			if(length_squared(pThruster->GetAttachPos() - pGroupBlock->GetPos()) <= 48.0f * 48.0f)
++			{
++				pThruster->AttachToPhysicalBlock(pPhysicalBlock);
++				break;
++			}
++		}
++	}
++}
++
++bool CGameControllerBuilder::ConnectSeatToWinch(int ClientId, CBuilderSeat *pSeat, CBuilderWinch *pWinch)
++{
++	if(!pSeat || !pWinch || pSeat->IsMarkedForDestroy() || pWinch->IsMarkedForDestroy())
++		return false;
++	if(!IsBlockVisibleTo(pSeat->GetOwnerId(), ClientId) || !IsBlockVisibleTo(pWinch->GetOwnerId(), ClientId))
++		return false;
++	auto ExistingConnection = m_WinchSeatConnection.find(pWinch);
++	if(ExistingConnection != m_WinchSeatConnection.end() && ExistingConnection->second != pSeat)
++	{
++		GameServer()->SendChatTarget(ClientId, "该物理套件已连接其他驾驶座");
++		return false;
++	}
++
++	std::vector<CBuilderWinch *> &vWinches = m_SeatWinchConnections[pSeat];
++	if(std::find(vWinches.begin(), vWinches.end(), pWinch) == vWinches.end())
++		vWinches.push_back(pWinch);
++	m_WinchSeatConnection[pWinch] = pSeat;
++	return true;
++}
++
++bool CGameControllerBuilder::ConnectSeatToThruster(int ClientId, CBuilderSeat *pSeat, CBuilderThruster *pThruster)
++{
++	if(!pSeat || !pThruster || pSeat->IsMarkedForDestroy() || pThruster->IsMarkedForDestroy())
++		return false;
++	if(!IsBlockVisibleTo(pSeat->GetOwnerId(), ClientId) || !IsBlockVisibleTo(pThruster->GetOwnerId(), ClientId))
++		return false;
++	auto ExistingConnection = m_ThrusterSeatConnection.find(pThruster);
++	if(ExistingConnection != m_ThrusterSeatConnection.end() && ExistingConnection->second != pSeat)
++	{
++		GameServer()->SendChatTarget(ClientId, "该物理套件已连接其他驾驶座");
++		return false;
++	}
++
++	std::vector<CBuilderThruster *> &vThrusters = m_SeatThrusterConnections[pSeat];
++	if(std::find(vThrusters.begin(), vThrusters.end(), pThruster) == vThrusters.end())
++		vThrusters.push_back(pThruster);
++	m_ThrusterSeatConnection[pThruster] = pSeat;
++	return true;
++}
++
++std::vector<CBuilderWinch *> *CGameControllerBuilder::PruneSeatWinchConnections(CBuilderSeat *pSeat, int ClientId)
++{
++	auto It = m_SeatWinchConnections.find(pSeat);
++	if(It == m_SeatWinchConnections.end())
++		return nullptr;
++
++	auto &vWinches = It->second;
++	for(auto WinchIt = vWinches.begin(); WinchIt != vWinches.end();)
++	{
++		CBuilderWinch *pWinch = *WinchIt;
++		if(!pWinch || pWinch->IsMarkedForDestroy() || !IsBlockVisibleTo(pWinch->GetOwnerId(), ClientId))
++		{
++			if(pWinch)
++			{
++				auto ConnIt = m_WinchSeatConnection.find(pWinch);
++				if(ConnIt != m_WinchSeatConnection.end() && ConnIt->second == pSeat)
++					m_WinchSeatConnection.erase(ConnIt);
++			}
++			WinchIt = vWinches.erase(WinchIt);
++		}
++		else
++			++WinchIt;
++	}
++
++	if(vWinches.empty())
++	{
++		m_SeatWinchConnections.erase(It);
++		return nullptr;
++	}
++	return &vWinches;
++}
++
++const std::vector<CBuilderWinch *> *CGameControllerBuilder::GetSeatWinchConnections(CBuilderSeat *pSeat) const
++{
++	auto It = m_SeatWinchConnections.find(pSeat);
++	return It != m_SeatWinchConnections.end() ? &It->second : nullptr;
++}
++
++std::vector<CBuilderThruster *> *CGameControllerBuilder::PruneSeatThrusterConnections(CBuilderSeat *pSeat, int ClientId)
++{
++	auto It = m_SeatThrusterConnections.find(pSeat);
++	if(It == m_SeatThrusterConnections.end())
++		return nullptr;
++
++	auto &vThrusters = It->second;
++	for(auto ThrusterIt = vThrusters.begin(); ThrusterIt != vThrusters.end();)
++	{
++		CBuilderThruster *pThruster = *ThrusterIt;
++		if(!pThruster || pThruster->IsMarkedForDestroy() || !IsBlockVisibleTo(pThruster->GetOwnerId(), ClientId))
++		{
++			if(pThruster)
++			{
++				auto ConnIt = m_ThrusterSeatConnection.find(pThruster);
++				if(ConnIt != m_ThrusterSeatConnection.end() && ConnIt->second == pSeat)
++					m_ThrusterSeatConnection.erase(ConnIt);
++			}
++			ThrusterIt = vThrusters.erase(ThrusterIt);
++		}
++		else
++			++ThrusterIt;
++	}
++
++	if(vThrusters.empty())
++	{
++		m_SeatThrusterConnections.erase(It);
++		return nullptr;
++	}
++	return &vThrusters;
++}
++
++const std::vector<CBuilderThruster *> *CGameControllerBuilder::GetSeatThrusterConnections(CBuilderSeat *pSeat) const
++{
++	auto It = m_SeatThrusterConnections.find(pSeat);
++	return It != m_SeatThrusterConnections.end() ? &It->second : nullptr;
++}
++
++void CGameControllerBuilder::RemoveSeatConnections(CBuilderSeat *pSeat)
++{
++	if(!pSeat)
++		return;
++	auto It = m_SeatWinchConnections.find(pSeat);
++	if(It != m_SeatWinchConnections.end())
++	{
++		for(CBuilderWinch *pWinch : It->second)
++		{
++			auto Wit = m_WinchSeatConnection.find(pWinch);
++			if(Wit != m_WinchSeatConnection.end() && Wit->second == pSeat)
++				m_WinchSeatConnection.erase(Wit);
++		}
++		m_SeatWinchConnections.erase(It);
++	}
++	auto ThrusterIt = m_SeatThrusterConnections.find(pSeat);
++	if(ThrusterIt != m_SeatThrusterConnections.end())
++	{
++		for(CBuilderThruster *pThruster : ThrusterIt->second)
++		{
++			auto Tit = m_ThrusterSeatConnection.find(pThruster);
++			if(Tit != m_ThrusterSeatConnection.end() && Tit->second == pSeat)
++				m_ThrusterSeatConnection.erase(Tit);
++		}
++		m_SeatThrusterConnections.erase(ThrusterIt);
++	}
++}
++
++void CGameControllerBuilder::RemoveWinchSeatConnection(CBuilderWinch *pWinch)
++{
++	if(!pWinch)
++		return;
++	auto Wit = m_WinchSeatConnection.find(pWinch);
++	if(Wit == m_WinchSeatConnection.end())
++		return;
++	CBuilderSeat *pSeat = Wit->second;
++	m_WinchSeatConnection.erase(Wit);
++	auto Sit = m_SeatWinchConnections.find(pSeat);
++	if(Sit != m_SeatWinchConnections.end())
++	{
++		auto &vWinches = Sit->second;
++		vWinches.erase(std::remove(vWinches.begin(), vWinches.end(), pWinch), vWinches.end());
++		if(vWinches.empty())
++			m_SeatWinchConnections.erase(Sit);
++	}
++}
++
++CBuilderSeat *CGameControllerBuilder::GetDrivingSeatForThruster(CBuilderThruster *pThruster) const
++{
++	auto It = m_ThrusterSeatConnection.find(pThruster);
++	return It != m_ThrusterSeatConnection.end() ? It->second : nullptr;
++}
++
++void CGameControllerBuilder::RemoveThrusterSeatConnection(CBuilderThruster *pThruster)
++{
++	if(!pThruster)
++		return;
++	auto Tit = m_ThrusterSeatConnection.find(pThruster);
++	if(Tit == m_ThrusterSeatConnection.end())
++		return;
++	CBuilderSeat *pSeat = Tit->second;
++	m_ThrusterSeatConnection.erase(Tit);
++	auto Sit = m_SeatThrusterConnections.find(pSeat);
++	if(Sit != m_SeatThrusterConnections.end())
++	{
++		auto &vThrusters = Sit->second;
++		vThrusters.erase(std::remove(vThrusters.begin(), vThrusters.end(), pThruster), vThrusters.end());
++		if(vThrusters.empty())
++			m_SeatThrusterConnections.erase(Sit);
++	}
++}
++
++CBuilderSeat *CGameControllerBuilder::GetDrivingSeatForWinch(CBuilderWinch *pWinch) const
++{
++	auto It = m_WinchSeatConnection.find(pWinch);
++	return It != m_WinchSeatConnection.end() ? It->second : nullptr;
++}
++
++void CGameControllerBuilder::EnterDrivingSeat(int ClientId, CBuilderSeat *pSeat)
++{
++	if(ClientId < 0 || ClientId >= MAX_CLIENTS || !pSeat || pSeat->IsMarkedForDestroy() || pSeat->IsOccupied() || !pSeat->IsAttachedToPhysicalBlock())
++		return;
++	CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
++	CCharacter *pChr = pPlayer ? pPlayer->GetCharacter() : nullptr;
++	if(!pChr)
++		return;
++
++	ClearPlayerPreviewEntities(ClientId);
++	m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
++	m_apPlayerOperatingWinch[ClientId] = nullptr;
++	m_apPlayerOperatingThruster[ClientId] = nullptr;
++	m_apPlayerDrivingSeat[ClientId] = pSeat;
++	m_aPlayerDrivingSeatMode[ClientId] = DRIVINGSEAT_MENU;
++	m_aPlayerDrivingSeatSelectedIndex[ClientId] = 0;
++	m_aPlayerPrevNextWeapon[ClientId] = (int)(unsigned char)pChr->GetCore().m_Input.m_NextWeapon;
++	m_aPlayerPrevPrevWeapon[ClientId] = (int)(unsigned char)pChr->GetCore().m_Input.m_PrevWeapon;
++	int IgnoredNext = 0;
++	int IgnoredPrev = 0;
++	pChr->ConsumeWeaponWheelInput(&IgnoredNext, &IgnoredPrev);
++	m_aPlayerPrevHookInput[ClientId] = pChr->GetCore().m_Input.m_Hook;
++	m_aPlayerPrevJumpInput[ClientId] = pChr->GetCore().m_Input.m_Jump;
++	pSeat->SetDriverId(ClientId);
++	pChr->ReleaseHook();
++	pChr->SetPosition(pSeat->GetSeatPos());
++	pChr->SetVelocity(vec2(0.0f, 0.0f));
++	SendImmediateBroadcast(ClientId);
++	GameServer()->SendChatTarget(ClientId, "已进入驾驶座，跳跃脱离");
++}
++
++void CGameControllerBuilder::LeaveDrivingSeat(int ClientId, bool MovePlayerOut)
++{
++	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
++		return;
++	CBuilderSeat *pSeat = m_apPlayerDrivingSeat[ClientId];
++	if(pSeat && pSeat->GetDriverId() == ClientId)
++		pSeat->ClearDriverId();
++	m_apPlayerDrivingSeat[ClientId] = nullptr;
++	m_aPlayerDrivingSeatMode[ClientId] = DRIVINGSEAT_NONE;
++	m_aPlayerDrivingSeatSelectedIndex[ClientId] = 0;
++	m_apPlayerOperatingWinch[ClientId] = nullptr;
++	m_apPlayerOperatingThruster[ClientId] = nullptr;
++	if(MovePlayerOut && pSeat)
++	{
++		CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
++		CCharacter *pChr = pPlayer ? pPlayer->GetCharacter() : nullptr;
++		if(pChr)
++		{
++			pChr->SetPosition(pSeat->GetSeatPos() + vec2(0.0f, -32.0f));
++			pChr->SetVelocity(vec2(0.0f, -2.0f));
++			pChr->ReleaseHook();
++		}
++	}
++	SendImmediateBroadcast(ClientId);
++}
++
++void CGameControllerBuilder::TickDrivingSeat(int ClientId, CCharacter *pChr)
++{
++	CBuilderSeat *pSeat = m_apPlayerDrivingSeat[ClientId];
++	if(!pSeat || pSeat->IsMarkedForDestroy() || pSeat->GetDriverId() != ClientId || !pSeat->IsAttachedToPhysicalBlock())
++	{
++		LeaveDrivingSeat(ClientId, false);
++		return;
++	}
++
++	const int Jump = pChr->GetCore().m_Input.m_Jump;
++	const int Hook = pChr->GetCore().m_Input.m_Hook;
++	if(Jump && !m_aPlayerPrevJumpInput[ClientId])
++	{
++		m_aPlayerPrevJumpInput[ClientId] = Jump;
++		LeaveDrivingSeat(ClientId);
++		return;
++	}
++
++	pChr->ReleaseHook();
++	pChr->SetPosition(pSeat->GetSeatPos());
++	pChr->SetVelocity(vec2(0.0f, 0.0f));
++	if(pChr->GetActiveWeapon() != WEAPON_GRENADE)
++		pChr->SetActiveWeapon(WEAPON_GRENADE);
++	m_aPlayerLastWeapon[ClientId] = WEAPON_GRENADE;
++
++	std::vector<CBuilderWinch *> *pvWinches = PruneSeatWinchConnections(pSeat, ClientId);
++	const int WinchCount = pvWinches ? (int)pvWinches->size() : 0;
++	std::vector<CBuilderThruster *> *pvThrusters = PruneSeatThrusterConnections(pSeat, ClientId);
++	const int ThrusterCount = pvThrusters ? (int)pvThrusters->size() : 0;
++	const int TotalSuites = WinchCount + ThrusterCount;
++
++	if(TotalSuites == 0)
++	{
++		m_aPlayerDrivingSeatSelectedIndex[ClientId] = 0;
++		m_aPlayerDrivingSeatMode[ClientId] = DRIVINGSEAT_MENU;
++	}
++	else if(m_aPlayerDrivingSeatSelectedIndex[ClientId] >= TotalSuites)
++	{
++		m_aPlayerDrivingSeatSelectedIndex[ClientId] = TotalSuites - 1;
++	}
++
++	if(Hook && !m_aPlayerPrevHookInput[ClientId] && m_aPlayerDrivingSeatMode[ClientId] != DRIVINGSEAT_MENU)
++	{
++		m_aPlayerDrivingSeatMode[ClientId] = DRIVINGSEAT_MENU;
++		m_apPlayerOperatingWinch[ClientId] = nullptr;
++		m_apPlayerOperatingThruster[ClientId] = nullptr;
++		SendImmediateBroadcast(ClientId);
++	}
++
++	const int MoveDir = pChr->GetInputDirection();
++	if(pvThrusters && MoveDir != 0)
++	{
++		for(CBuilderThruster *pThruster : *pvThrusters)
++		{
++			if(!pThruster)
++				continue;
++			const vec2 ThrustDir = pThruster->GetThrustDir();
++			if((MoveDir > 0 && ThrustDir.x < -0.5f) || (MoveDir < 0 && ThrustDir.x > 0.5f))
++				pThruster->ApplyDriveThrust();
++		}
++	}
++
++	int NextPresses = 0;
++	int PrevPresses = 0;
++	pChr->ConsumeWeaponWheelInput(&NextPresses, &PrevPresses);
++
++	if(m_aPlayerDrivingSeatMode[ClientId] == DRIVINGSEAT_MENU && TotalSuites > 0)
++	{
++		int Delta = 0;
++		if(NextPresses > 0 && NextPresses < 128)
++			Delta += NextPresses;
++		if(PrevPresses > 0 && PrevPresses < 128)
++			Delta -= PrevPresses;
++		if(Delta != 0)
++		{
++			m_aPlayerDrivingSeatSelectedIndex[ClientId] = (m_aPlayerDrivingSeatSelectedIndex[ClientId] + Delta) % TotalSuites;
++			if(m_aPlayerDrivingSeatSelectedIndex[ClientId] < 0)
++				m_aPlayerDrivingSeatSelectedIndex[ClientId] += TotalSuites;
++			SendImmediateBroadcast(ClientId);
++		}
++	}
++	else if(m_aPlayerDrivingSeatMode[ClientId] == DRIVINGSEAT_WINCH)
++	{
++		CBuilderWinch *pWinch = m_apPlayerOperatingWinch[ClientId];
++		CBuilderRope *pRope = pWinch ? pWinch->GetRope() : nullptr;
++		if(!pWinch || pWinch->IsMarkedForDestroy() || !pRope)
++		{
++			m_aPlayerDrivingSeatMode[ClientId] = DRIVINGSEAT_MENU;
++			m_apPlayerOperatingWinch[ClientId] = nullptr;
++			SendImmediateBroadcast(ClientId);
++		}
++		else
++		{
++			float NewScale = pRope->GetRestScale();
++			if(NextPresses > 0 && NextPresses < 128)
++				NewScale += NextPresses * 0.05f;
++			if(PrevPresses > 0 && PrevPresses < 128)
++				NewScale -= PrevPresses * 0.05f;
++			if(NewScale != pRope->GetRestScale())
++			{
++				pRope->SetRestScale(NewScale);
++				SendImmediateBroadcast(ClientId);
++			}
++		}
++	}
++	else if(m_aPlayerDrivingSeatMode[ClientId] == DRIVINGSEAT_THRUSTER)
++	{
++		CBuilderThruster *pThruster = m_apPlayerOperatingThruster[ClientId];
++		if(!pThruster || pThruster->IsMarkedForDestroy())
++		{
++			m_aPlayerDrivingSeatMode[ClientId] = DRIVINGSEAT_MENU;
++			m_apPlayerOperatingThruster[ClientId] = nullptr;
++			SendImmediateBroadcast(ClientId);
++		}
++		else
++		{
++			float NewScale = pThruster->GetForceScale();
++			if(NextPresses > 0 && NextPresses < 128)
++				NewScale += NextPresses * 0.05f;
++			if(PrevPresses > 0 && PrevPresses < 128)
++				NewScale -= PrevPresses * 0.05f;
++			if(NewScale != pThruster->GetForceScale())
++			{
++				pThruster->SetForceScale(NewScale);
++				SendImmediateBroadcast(ClientId);
++			}
++		}
++	}
++
++	m_aPlayerPrevHookInput[ClientId] = Hook;
++	m_aPlayerPrevJumpInput[ClientId] = Jump;
++}
++
++bool CGameControllerBuilder::HandleDrivingSeatFire(int ClientId)
++{
++	CBuilderSeat *pSeat = m_apPlayerDrivingSeat[ClientId];
++	if(!pSeat || pSeat->IsMarkedForDestroy() || m_aPlayerDrivingSeatMode[ClientId] != DRIVINGSEAT_MENU)
++		return true;
++	std::vector<CBuilderWinch *> *pvWinches = PruneSeatWinchConnections(pSeat, ClientId);
++	std::vector<CBuilderThruster *> *pvThrusters = PruneSeatThrusterConnections(pSeat, ClientId);
++	const int WinchCount = pvWinches ? (int)pvWinches->size() : 0;
++	const int ThrusterCount = pvThrusters ? (int)pvThrusters->size() : 0;
++	if(WinchCount + ThrusterCount <= 0)
++	{
++		GameServer()->SendChatTarget(ClientId, "驾驶座没有连接可控套件");
++		return true;
++	}
++	int Index = std::clamp(m_aPlayerDrivingSeatSelectedIndex[ClientId], 0, WinchCount + ThrusterCount - 1);
++	if(Index < WinchCount)
++	{
++		CBuilderWinch *pWinch = (*pvWinches)[Index];
++		if(!pWinch || pWinch->IsMarkedForDestroy() || !pWinch->GetRope())
++		{
++			GameServer()->SendChatTarget(ClientId, "该铰轮没有可操作绳索");
++			return true;
++		}
++		m_apPlayerOperatingWinch[ClientId] = pWinch;
++		m_apPlayerOperatingThruster[ClientId] = nullptr;
++		m_aPlayerDrivingSeatMode[ClientId] = DRIVINGSEAT_WINCH;
++		SendImmediateBroadcast(ClientId);
++		return true;
++	}
++	CBuilderThruster *pThruster = (*pvThrusters)[Index - WinchCount];
++	if(!pThruster || pThruster->IsMarkedForDestroy())
++	{
++		GameServer()->SendChatTarget(ClientId, "该推进器不可操作");
++		return true;
++	}
++	m_apPlayerOperatingWinch[ClientId] = nullptr;
++	m_apPlayerOperatingThruster[ClientId] = pThruster;
++	m_aPlayerDrivingSeatMode[ClientId] = DRIVINGSEAT_THRUSTER;
++	SendImmediateBroadcast(ClientId);
++	return true;
++}
++
+ CBuilderBlock *CGameControllerBuilder::IntersectActivatableBlock(int ClientId, vec2 From, vec2 To)
+ {
+ 	CBuilderBlock *pBestBlock = nullptr;
+@@ -1055,6 +1781,8 @@ bool CGameControllerBuilder::ActivatePhysicalBlock(int ClientId, CBuilderBlock *
+ 		vLocalCells.push_back(pGroupBlock->GetPos() - Pos);
+ 	CPhysicalBlock *pPhysicalBlock = new CPhysicalBlock(&GameServer()->m_World, Pos, OwnerId, pBlock->GetBlockType(), vLocalCells);
+ 	AttachNearbyWinchesToPhysicalBlock(ClientId, Group, pPhysicalBlock);
++	AttachNearbySeatsToPhysicalBlock(ClientId, Group, pPhysicalBlock);
++	AttachNearbyThrustersToPhysicalBlock(ClientId, Group, pPhysicalBlock);
+ 
+ 	static const int dx[] = {0, 1, 0, -1};
+ 	static const int dy[] = {-1, 0, 1, 0};
+@@ -1123,12 +1851,6 @@ bool CGameControllerBuilder::ActivateFreezeFlow(int ClientId, CBuilderBlock *pBl
+ 		}
+ 	}
+ 
+-	if((int)m_FlowingFreezeGrid.size() + (int)Group.size() > MAX_FLOWING_FREEZE_CELLS)
+-	{
+-		GameServer()->SendChatTarget(ClientId, "FREEZE流体数量已达上限");
+-		return false;
+-	}
+-
+ 	std::set<CBuilderBlock *> DirtyNeighbors;
+ 	std::vector<std::pair<int, int>> vFlowCells;
+ 	vFlowCells.reserve(Group.size());
+@@ -1252,8 +1974,87 @@ bool CGameControllerBuilder::OnBuilderWinchPlaced(int ClientId, vec2 Pos, CBuild
+ 	return true;
+ }
+ 
++bool CGameControllerBuilder::OnBuilderSeatPlaced(int ClientId, vec2 Pos, CBuilderSeat *pSeat)
++{
++	if(ClientId < 0 || ClientId >= MAX_CLIENTS || !pSeat)
++		return false;
++
++	auto &vpEntities = m_vpPlayerPreviewEntities[ClientId];
++	vpEntities.erase(std::remove(vpEntities.begin(), vpEntities.end(), pSeat), vpEntities.end());
++	m_aPlayerLastPlacePos[ClientId] = Pos;
++	m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = true;
+ 
++	GameServer()->CreateHammerHit(Pos);
++	GameServer()->SendChatTarget(ClientId, "已放置驾驶座");
++
++	CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
++	if(pPlayer && pPlayer->GetCharacter() && pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_GRENADE && m_aPlayerSelectionStage[ClientId] == SELECTSTAGE_NONE)
++		CreatePhysicalToolPreview(ClientId);
++	return true;
++}
+ 
++bool CGameControllerBuilder::OnBuilderThrusterPlaced(int ClientId, vec2 Pos, CBuilderThruster *pThruster)
++{
++	if(ClientId < 0 || ClientId >= MAX_CLIENTS || !pThruster)
++		return false;
++
++	auto &vpEntities = m_vpPlayerPreviewEntities[ClientId];
++	vpEntities.erase(std::remove(vpEntities.begin(), vpEntities.end(), pThruster), vpEntities.end());
++	m_aPlayerLastPlacePos[ClientId] = Pos;
++	m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = true;
++
++	GameServer()->CreateHammerHit(Pos);
++	GameServer()->SendChatTarget(ClientId, "已放置推进器");
++
++	CPlayer *pPlayer = GameServer()->m_apPlayers[ClientId];
++	if(pPlayer && pPlayer->GetCharacter() && pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_GRENADE && m_aPlayerSelectionStage[ClientId] == SELECTSTAGE_NONE)
++		CreatePhysicalToolPreview(ClientId);
++	return true;
++}
++
++void CGameControllerBuilder::OnBuilderSeatDestroyed(CBuilderSeat *pSeat)
++{
++	if(!pSeat)
++		return;
++	for(int i = 0; i < MAX_CLIENTS; i++)
++	{
++		if(m_apPlayerDrivingSeat[i] == pSeat)
++			LeaveDrivingSeat(i, false);
++	}
++	RemoveSeatConnections(pSeat);
++}
++
++void CGameControllerBuilder::OnBuilderWinchDestroyed(CBuilderWinch *pWinch)
++{
++	if(!pWinch)
++		return;
++	for(int i = 0; i < MAX_CLIENTS; i++)
++	{
++		if(m_apPlayerOperatingWinch[i] == pWinch)
++		{
++			m_apPlayerOperatingWinch[i] = nullptr;
++			if(m_aPlayerDrivingSeatMode[i] == DRIVINGSEAT_WINCH)
++				m_aPlayerDrivingSeatMode[i] = DRIVINGSEAT_MENU;
++		}
++	}
++	RemoveWinchSeatConnection(pWinch);
++}
++
++void CGameControllerBuilder::OnBuilderThrusterDestroyed(CBuilderThruster *pThruster)
++{
++	if(!pThruster)
++		return;
++	for(int i = 0; i < MAX_CLIENTS; i++)
++	{
++		if(m_apPlayerOperatingThruster[i] == pThruster)
++		{
++			m_apPlayerOperatingThruster[i] = nullptr;
++			if(m_aPlayerDrivingSeatMode[i] == DRIVINGSEAT_THRUSTER)
++				m_aPlayerDrivingSeatMode[i] = DRIVINGSEAT_MENU;
++		}
++	}
++	RemoveThrusterSeatConnection(pThruster);
++}
+ 
+ // +++ ADD: 实现 FindGroupLeader (直接从 builder_block.cpp 移动过来) +++
+ CBuilderBlock* CGameControllerBuilder::FindGroupLeader(const std::vector<CBuilderBlock*>& MergedGroup) const
+@@ -1808,10 +2609,11 @@ void CGameControllerBuilder::ExitSelectionMode(int ClientId)
+ {  
+     if(ClientId < 0 || ClientId >= MAX_CLIENTS)  
+         return;  
+-      
+-    m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;  
+-    m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
+-    m_apPlayerOperatingWinch[ClientId] = nullptr;
++
++	m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;  
++	m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
++	m_apPlayerOperatingWinch[ClientId] = nullptr;
++	m_apPlayerOperatingThruster[ClientId] = nullptr;
+       
+     // 清理选择预览实体  
+     ClearPlayerPreviewEntities(ClientId);  
+@@ -1863,9 +2665,15 @@ void CGameControllerBuilder::CreatePhysicalToolSelectionPreview(int ClientId)
+ 	ClearPlayerPreviewEntities(ClientId);
+ 
+ 	const vec2 PlayerPos = m_aPlayerLockedPosition[ClientId];
+-	const vec2 SelectorPos = PlayerPos + vec2(0.0f, -170.0f);
+-	CPhysicalToolSelector *pSelector = new CPhysicalToolSelector(&GameServer()->m_World, SelectorPos, ClientId, PHYSICALTOOL_WINCH);
+-	m_vpPlayerPreviewEntities[ClientId].push_back(pSelector);
++	const float Radius = 170.0f;
++	const float StartAngle = -105.0f;
++	for(int Tool = 0; Tool < NUM_PHYSICALTOOLS; Tool++)
++	{
++		const float Angle = (StartAngle + Tool * 30.0f) * pi / 180.0f;
++		const vec2 SelectorPos = PlayerPos + vec2(cos(Angle) * Radius, sin(Angle) * Radius);
++		CPhysicalToolSelector *pSelector = new CPhysicalToolSelector(&GameServer()->m_World, SelectorPos, ClientId, Tool);
++		m_vpPlayerPreviewEntities[ClientId].push_back(pSelector);
++	}
+ }
+ 
+ void CGameControllerBuilder::OnPhysicalToolSelected(int ClientId, int Tool)
+@@ -1877,6 +2685,14 @@ void CGameControllerBuilder::OnPhysicalToolSelected(int ClientId, int Tool)
+ 
+ 	m_aPlayerPhysicalTool[ClientId] = Tool;
+ 	m_aPlayerSelectionExitTick[ClientId] = Server()->Tick();
++	if(Tool == PHYSICALTOOL_THRUSTER)
++	{
++		m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_THRUSTER_DIRECTION;
++		m_aPlayerPendingThrusterDirection[ClientId] = m_aPlayerThrusterDirection[ClientId];
++		ClearPlayerPreviewEntities(ClientId);
++		SendImmediateBroadcast(ClientId);
++		return;
++	}
+ 	ExitSelectionMode(ClientId);
+ 	m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = true;
+ }
+@@ -1898,6 +2714,10 @@ const char *CGameControllerBuilder::GetPhysicalToolName(int ClientId) const
+ {
+ 	if(ClientId >= 0 && ClientId < MAX_CLIENTS && m_aPlayerPhysicalTool[ClientId] == PHYSICALTOOL_WINCH)
+ 		return "铰轮";
++	if(ClientId >= 0 && ClientId < MAX_CLIENTS && m_aPlayerPhysicalTool[ClientId] == PHYSICALTOOL_SEAT)
++		return "驾驶座";
++	if(ClientId >= 0 && ClientId < MAX_CLIENTS && m_aPlayerPhysicalTool[ClientId] == PHYSICALTOOL_THRUSTER)
++		return "推进器";
+ 	return "铰轮";
+ }
+ 
+@@ -2059,10 +2879,73 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
+         m_aPlayerBroadcastTick[ClientId] = Server()->Tick();
+ 
+         int iStage = m_aPlayerSelectionStage[ClientId];
+-        if(iStage == SELECTSTAGE_ANGLE)
++        if(IsDrivingSeatActive(ClientId))
++        {
++            CBuilderSeat *pSeat = m_apPlayerDrivingSeat[ClientId];
++            const std::vector<CBuilderWinch *> *pvWinches = GetSeatWinchConnections(pSeat);
++            const std::vector<CBuilderThruster *> *pvThrusters = GetSeatThrusterConnections(pSeat);
++            if(m_aPlayerDrivingSeatMode[ClientId] == DRIVINGSEAT_WINCH)
++            {
++                CBuilderWinch *pWinch = m_apPlayerOperatingWinch[ClientId];
++                CBuilderRope *pRope = pWinch ? pWinch->GetRope() : nullptr;
++                float Scale = pRope ? pRope->GetRestScale() : 1.0f;
++                const int Steps = 18;
++                const int Filled = std::clamp((int)(Scale / 2.0f * Steps + 0.5f), 0, Steps);
++                char aBar[32];
++                for(int i = 0; i < Steps; i++)
++                    aBar[i] = i < Filled ? 'I' : ' ';
++                aBar[Steps] = '\0';
++                char aBuf[128];
++                str_format(aBuf, sizeof(aBuf), "驾驶座->铰轮  操作绳长:%.0f%% 短[%s]长  右键返回 跳跃离座",
++                    Scale * 100.0f, aBar);
++                GameServer()->SendBroadcast(aBuf, ClientId);
++            }
++            else if(m_aPlayerDrivingSeatMode[ClientId] == DRIVINGSEAT_THRUSTER)
++            {
++                CBuilderThruster *pThruster = m_apPlayerOperatingThruster[ClientId];
++                const float Scale = pThruster ? pThruster->GetForceScale() : 1.0f;
++                const int Steps = 18;
++                const int Filled = std::clamp((int)(Scale / 2.0f * Steps + 0.5f), 0, Steps);
++                char aBar[32];
++                for(int i = 0; i < Steps; i++)
++                    aBar[i] = i < Filled ? 'I' : ' ';
++                aBar[Steps] = '\0';
++                char aBuf[128];
++                str_format(aBuf, sizeof(aBuf), "驾驶座->推进器  推力:%.0f%% 小[%s]大  右键返回 跳跃离座",
++                    Scale * 100.0f, aBar);
++                GameServer()->SendBroadcast(aBuf, ClientId);
++            }
++            else if((!pvWinches || pvWinches->empty()) && (!pvThrusters || pvThrusters->empty()))
++            {
++                GameServer()->SendBroadcast("驾驶座:未连接可控套件  跳跃离座", ClientId);
++            }
++            else
++            {
++                char aBuf[256];
++                int Offset = 0;
++                Offset += str_format(aBuf + Offset, sizeof(aBuf) - Offset, "驾驶座套件菜单  滚轮选择 左键操作 跳跃离座\n");
++                const int WinchCount = pvWinches ? (int)pvWinches->size() : 0;
++                const int ThrusterCount = pvThrusters ? (int)pvThrusters->size() : 0;
++                for(int i = 0; i < WinchCount && Offset < (int)sizeof(aBuf); i++)
++                {
++                    const bool Selected = i == m_aPlayerDrivingSeatSelectedIndex[ClientId];
++                    Offset += str_format(aBuf + Offset, sizeof(aBuf) - Offset, "%s铰轮%d%s%s",
++                        Selected ? ">" : "", i + 1, Selected ? "<" : "", i + 1 < WinchCount + ThrusterCount ? "\n" : "");
++                }
++                for(int i = 0; i < ThrusterCount && Offset < (int)sizeof(aBuf); i++)
++                {
++                    const int MenuIndex = WinchCount + i;
++                    const bool Selected = MenuIndex == m_aPlayerDrivingSeatSelectedIndex[ClientId];
++                    Offset += str_format(aBuf + Offset, sizeof(aBuf) - Offset, "%s推进器%d%s%s",
++                        Selected ? ">" : "", i + 1, Selected ? "<" : "", MenuIndex + 1 < WinchCount + ThrusterCount ? "\n" : "");
++                }
++                GameServer()->SendBroadcast(aBuf, ClientId);
++            }
++        }
++        else if(iStage == SELECTSTAGE_ANGLE)
+         {
+         	char aAngleBuf[64];
+-        	str_format(aAngleBuf, sizeof(aAngleBuf), "选择角度: %dF2  左键确认", (int)(m_aPlayerPendingAngle[ClientId] * 180.0f / pi + 360.0f) % 360);
++		str_format(aAngleBuf, sizeof(aAngleBuf), "选择角度:%d度  左键确认", (int)(m_aPlayerPendingAngle[ClientId] * 180.0f / pi + 360.0f) % 360);
+         	GameServer()->SendBroadcast(aAngleBuf, ClientId);
+         }
+         else if(iStage == SELECTSTAGE_SPEED)
+@@ -2075,15 +2958,15 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
+         {
+             CBuilderWinch *pWinch = m_apPlayerOperatingWinch[ClientId];
+             CBuilderRope *pRope = pWinch ? pWinch->GetRope() : nullptr;
+-            float Length = pRope ? pRope->GetRestLength() : 32.0f;
++            float Scale = pRope ? pRope->GetRestScale() : 1.0f;
+             const int Steps = 18;
+-            const int Filled = std::clamp((int)((Length - 32.0f) / (960.0f - 32.0f) * Steps + 0.5f), 0, Steps);
++            const int Filled = std::clamp((int)(Scale / 2.0f * Steps + 0.5f), 0, Steps);
+             char aBar[32];
+             for(int i = 0; i < Steps; i++)
+                 aBar[i] = i < Filled ? 'I' : ' ';
+             aBar[Steps] = '\0';
+             char aBuf[96];
+-            str_format(aBuf, sizeof(aBuf), "操作绳长:短[%s]长  左键确认", aBar);
++            str_format(aBuf, sizeof(aBuf), "操作绳长:%.0f%% 短[%s]长  左键确认", Scale * 100.0f, aBar);
+             GameServer()->SendBroadcast(aBuf, ClientId);
+         }
+         else if(iStage == SELECTSTAGE_PHYSICAL_TOOL)
+@@ -2091,11 +2974,17 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
+             const int HoveredTool = GetHoveredPhysicalTool(ClientId);
+             char aBuf[96];
+             if(HoveredTool >= 0)
+-                str_format(aBuf, sizeof(aBuf), "物理工具:%s", HoveredTool == PHYSICALTOOL_WINCH ? "铰轮" : GetPhysicalToolName(ClientId));
++                str_format(aBuf, sizeof(aBuf), "物理工具:%s", HoveredTool == PHYSICALTOOL_WINCH ? "铰轮" : HoveredTool == PHYSICALTOOL_SEAT ? "驾驶座" : "推进器");
+             else
+                 str_format(aBuf, sizeof(aBuf), "物理工具:%s  左键选择", GetPhysicalToolName(ClientId));
+             GameServer()->SendBroadcast(aBuf, ClientId);
+         }
++        else if(iStage == SELECTSTAGE_THRUSTER_DIRECTION)
++        {
++            char aBuf[96];
++            str_format(aBuf, sizeof(aBuf), "选择推进面:%s  左键确认", CardinalDirectionName(m_aPlayerPendingThrusterDirection[ClientId]));
++            GameServer()->SendBroadcast(aBuf, ClientId);
++        }
+         else if(iStage == SELECTSTAGE_ROPE_STYLE)
+         {
+             if(IsPlayerHoveringRopeStyleSelector(ClientId))
+@@ -2139,7 +3028,8 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
+         else if(pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_SHOTGUN)
+         {
+             char aTarget[32] = "无目标";
+-            GetRopeAimTarget(ClientId, nullptr, aTarget, sizeof(aTarget));
++            SBuilderRopeAnchor TargetAnchor;
++            GetRopeAimTarget(ClientId, &TargetAnchor, aTarget, sizeof(aTarget));
+             char aBuf[256];
+             str_format(aBuf, sizeof(aBuf), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n绳索工具:向[%s]发射绳索%s端 | 外观:%s F3切换",
+                 aTarget, m_aPlayerHasRopeAnchor[ClientId] ? "B" : "A", GetRopeStyleName(m_aPlayerRopeStyle[ClientId]));
+@@ -2147,9 +3037,18 @@ void CGameControllerBuilder::HandlePlayerBroadcast(int ClientId)
+         }
+         else if(pPlayer->GetCharacter()->GetActiveWeapon() == WEAPON_GRENADE)
+         {
+-            CBuilderWinch *pWinch = FindUsableWinchNear(ClientId, pPlayer->GetCharacter()->GetPos());
+-            if(pWinch)
+-                GameServer()->SendBroadcast("\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n按下[fire]操作铰轮", ClientId);
++            if(CBuilderSeat *pSeat = FindUsableSeatNear(ClientId, pPlayer->GetCharacter()->GetPos()))
++            {
++                (void)pSeat;
++                GameServer()->SendBroadcast("靠近驾驶座:左键进入驾驶座", ClientId);
++            }
++            else if(CBuilderWinch *pWinch = FindUsableWinchNear(ClientId, pPlayer->GetCharacter()->GetPos()))
++            {
++                CBuilderRope *pRope = pWinch->GetRope();
++                char aBuf[128];
++                str_format(aBuf, sizeof(aBuf), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n靠近铰轮:左键调节绳长 %.0f%%", (pRope ? pRope->GetRestScale() : 1.0f) * 100.0f);
++                GameServer()->SendBroadcast(aBuf, ClientId);
++            }
+             else
+             {
+                 char aBuf[128];
+@@ -2498,7 +3397,7 @@ void CGameControllerBuilder::Snap(int SnappingClient)
+     GameServer()->SnapSwitchers(SnappingClient);  
+ 	// 角度/速度选择阶段渲染预览箭头
+ 	int SnapStage = m_aPlayerSelectionStage[SnappingClient];
+-	if(SnapStage == SELECTSTAGE_ANGLE || SnapStage == SELECTSTAGE_SPEED)
++	if(SnapStage == SELECTSTAGE_ANGLE || SnapStage == SELECTSTAGE_SPEED || SnapStage == SELECTSTAGE_THRUSTER_DIRECTION)
+ 	{
+ 		// 分配激光ID
+ 		for(int k = 0; k < 3; k++)
+@@ -2508,7 +3407,7 @@ void CGameControllerBuilder::Snap(int SnappingClient)
+ 		// 箭头居中于角色上方，避免被角色遮挡
+ 		vec2 Center = m_aPlayerLockedPosition[SnappingClient] + vec2(0, -48);
+ 		float ArrowAngle = m_aPlayerPendingAngle[SnappingClient];
+-		vec2 Dir = direction(ArrowAngle);
++		vec2 Dir = SnapStage == SELECTSTAGE_THRUSTER_DIRECTION ? m_aPlayerPendingThrusterDirection[SnappingClient] : direction(ArrowAngle);
+ 		vec2 Perp = vec2(-Dir.y, Dir.x);
+ 
+ 		// 角度预览箭头(同比例放大，避开角色)
+@@ -2521,7 +3420,7 @@ void CGameControllerBuilder::Snap(int SnappingClient)
+ 		bool Sixup = Server()->IsSixup(SnappingClient);
+ 		CSnapContext Ctx(Ver, Sixup, SnappingClient);
+ 
+-		int Color = (SnapStage == SELECTSTAGE_ANGLE) ? 0xFFFF00 : 0xFF8800;
++		int Color = SnapStage == SELECTSTAGE_THRUSTER_DIRECTION ? 0xFFCC66 : (SnapStage == SELECTSTAGE_ANGLE) ? 0xFFFF00 : 0xFF8800;
+ 		GameServer()->SnapLaserObject(Ctx, m_aPlayerStageLaserIds[SnappingClient][0],
+ 			Vertex, LeftWing, Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+ 		GameServer()->SnapLaserObject(Ctx, m_aPlayerStageLaserIds[SnappingClient][1],
+@@ -2646,6 +3545,7 @@ void CGameControllerBuilder::ForceDisableBuildTools(int ClientId)
+ 	m_aPlayerSelectionStage[ClientId] = SELECTSTAGE_NONE;
+ 	m_aPlayerSuppressPlacementUntilFireRelease[ClientId] = false;
+ 	m_aPlayerBroadcastTick[ClientId] = Server()->Tick();
++	LeaveDrivingSeat(ClientId);
+ 	ClearPlayerPreviewEntities(ClientId);
+ }
+ 
+@@ -2762,10 +3662,12 @@ bool CGameControllerBuilder::CanFlowingFreezeOccupyGrid(int gx, int gy)
+ 	if(gx < -200 || gx > GameServer()->Collision()->GetWidth() + 200 ||
+ 		gy < -200 || gy > GameServer()->Collision()->GetHeight() + 200)
+ 		return false;
+-	if(GameServer()->Collision()->TestBox(Pos, vec2(28.0f, 28.0f)))
++	if(GetFlowingFreezeAtGrid(gx, gy))
+ 		return false;
+ 	if(GetBlockAtGrid(gx, gy))
+ 		return false;
++	if(GameServer()->Collision()->TestBox(Pos, vec2(28.0f, 28.0f)))
++		return false;
+ 	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
+ 		pEnt; pEnt = pEnt->TypeNext())
+ 	{
+@@ -2773,15 +3675,11 @@ bool CGameControllerBuilder::CanFlowingFreezeOccupyGrid(int gx, int gy)
+ 		if(pBlock && pBlock->BlocksFlowAtGrid(gx, gy))
+ 			return false;
+ 	}
+-	if(GetFlowingFreezeAtGrid(gx, gy))
+-		return false;
+ 	return true;
+ }
+ 
+ bool CGameControllerBuilder::SpawnFlowingFreeze(int OwnerId, int gx, int gy, int Level, vec2 FlowDir)
+ {
+-	if((int)m_FlowingFreezeGrid.size() >= MAX_FLOWING_FREEZE_CELLS)
+-		return false;
+ 	if(!CanFlowingFreezeOccupyGrid(gx, gy))
+ 		return false;
+ 
+diff --git a/src/game/server/gamemodes/builder.h b/src/game/server/gamemodes/builder.h
+index 5de5b4b..560bcb8 100644
+--- a/src/game/server/gamemodes/builder.h
++++ b/src/game/server/gamemodes/builder.h
+@@ -16,6 +16,8 @@ class CBlockSelector;
+ class CDoor;
+ class CFlowingFreeze;
+ class CBuilderWinch;
++class CBuilderSeat;
++class CBuilderThruster;
+ 
+ 
+   
+@@ -29,11 +31,14 @@ enum ESelectionStage
+ 	SELECTSTAGE_ROPE_STYLE = 4,
+ 	SELECTSTAGE_WINCH_LENGTH = 5,
+ 	SELECTSTAGE_PHYSICAL_TOOL = 6,
++	SELECTSTAGE_THRUSTER_DIRECTION = 7,
+ };
+ 
+ enum EPhysicalTool
+ {
+ 	PHYSICALTOOL_WINCH = 0,
++	PHYSICALTOOL_SEAT = 1,
++	PHYSICALTOOL_THRUSTER = 2,
+ 	NUM_PHYSICALTOOLS,
+ };
+ 
+@@ -45,6 +50,14 @@ enum ERopeStyle
+ 	NUM_ROPESTYLES,
+ };
+ 
++enum EDrivingSeatMode
++{
++	DRIVINGSEAT_NONE = 0,
++	DRIVINGSEAT_MENU,
++	DRIVINGSEAT_WINCH,
++	DRIVINGSEAT_THRUSTER,
++};
++
+ class CGameControllerBuilder : public CGameControllerDDRace  
+ {  
+ protected:  
+@@ -70,6 +83,14 @@ protected:
+ 	int m_aPlayerRopeStyle[MAX_CLIENTS];
+ 	CBuilderWinch *m_apPlayerOperatingWinch[MAX_CLIENTS];
+ 	int m_aPlayerPhysicalTool[MAX_CLIENTS];
++	CBuilderSeat *m_apPlayerDrivingSeat[MAX_CLIENTS];
++	CBuilderThruster *m_apPlayerOperatingThruster[MAX_CLIENTS];
++	int m_aPlayerDrivingSeatMode[MAX_CLIENTS];
++	int m_aPlayerDrivingSeatSelectedIndex[MAX_CLIENTS];
++	int m_aPlayerPrevHookInput[MAX_CLIENTS];
++	int m_aPlayerPrevJumpInput[MAX_CLIENTS];
++	vec2 m_aPlayerThrusterDirection[MAX_CLIENTS];
++	vec2 m_aPlayerPendingThrusterDirection[MAX_CLIENTS];
+ 	
+ 
+     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
+@@ -111,11 +132,14 @@ protected:
+     // 网格空间索引 (Phase 1)
+     std::unordered_map<uint64_t, CBuilderBlock*> m_BlockGrid;
+     std::unordered_map<uint64_t, CFlowingFreeze*> m_FlowingFreezeGrid;
++	std::unordered_map<CBuilderSeat*, std::vector<CBuilderWinch*>> m_SeatWinchConnections;
++	std::unordered_map<CBuilderWinch*, CBuilderSeat*> m_WinchSeatConnection;
++	std::unordered_map<CBuilderSeat*, std::vector<CBuilderThruster*>> m_SeatThrusterConnections;
++	std::unordered_map<CBuilderThruster*, CBuilderSeat*> m_ThrusterSeatConnection;
+ 
+ 
+     // 分帧处理常量 (Phase 6)
+     static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 2;
+-    static constexpr int MAX_FLOWING_FREEZE_CELLS = 512;
+ 
+ 
+ 
+@@ -144,8 +168,13 @@ public:
+ 	virtual bool AllowBlockSelection(int ClientId) const { return true; }
+ 	bool OnWeaponFire(class CCharacter *pChr, int Weapon, vec2 Direction, vec2 ProjStartPos) override;
+ 
+-    virtual bool OnBuilderBlockPlaced(int ClientId, vec2 Pos, class CBuilderBlock* pBlock);
++	virtual bool OnBuilderBlockPlaced(int ClientId, vec2 Pos, class CBuilderBlock* pBlock);
+ 	virtual bool OnBuilderWinchPlaced(int ClientId, vec2 Pos, CBuilderWinch *pWinch);
++	virtual bool OnBuilderSeatPlaced(int ClientId, vec2 Pos, CBuilderSeat *pSeat);
++	virtual bool OnBuilderThrusterPlaced(int ClientId, vec2 Pos, CBuilderThruster *pThruster);
++	void OnBuilderSeatDestroyed(CBuilderSeat *pSeat);
++	void OnBuilderWinchDestroyed(CBuilderWinch *pWinch);
++	void OnBuilderThrusterDestroyed(CBuilderThruster *pThruster);
+ 
+     // 拆除模式管理方法  
+     void EnterDemolishMode(int ClientId);  
+@@ -225,6 +254,27 @@ public:
+ 	bool WouldRopeStartEmbedded(const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB);
+ 	CBuilderWinch *FindUsableWinchNear(int ClientId, vec2 Pos);
+ 	void AttachNearbyWinchesToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
++	CBuilderSeat *FindUsableSeatNear(int ClientId, vec2 Pos, bool RequireAttached = true);
++	void AttachNearbySeatsToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
++	void AttachNearbyThrustersToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
++	bool ConnectSeatToWinch(int ClientId, CBuilderSeat *pSeat, CBuilderWinch *pWinch);
++	bool ConnectSeatToThruster(int ClientId, CBuilderSeat *pSeat, CBuilderThruster *pThruster);
++	void RemoveSeatConnections(CBuilderSeat *pSeat);
++	void RemoveWinchSeatConnection(CBuilderWinch *pWinch);
++	void RemoveThrusterSeatConnection(CBuilderThruster *pThruster);
++	std::vector<CBuilderWinch *> *PruneSeatWinchConnections(CBuilderSeat *pSeat, int ClientId);
++	const std::vector<CBuilderWinch *> *GetSeatWinchConnections(CBuilderSeat *pSeat) const;
++	std::vector<CBuilderThruster *> *PruneSeatThrusterConnections(CBuilderSeat *pSeat, int ClientId);
++	const std::vector<CBuilderThruster *> *GetSeatThrusterConnections(CBuilderSeat *pSeat) const;
++	bool IsWinchConnectedToSeat(CBuilderWinch *pWinch) const { return m_WinchSeatConnection.find(pWinch) != m_WinchSeatConnection.end(); }
++	bool IsThrusterConnectedToSeat(CBuilderThruster *pThruster) const { return m_ThrusterSeatConnection.find(pThruster) != m_ThrusterSeatConnection.end(); }
++	CBuilderSeat *GetDrivingSeatForWinch(CBuilderWinch *pWinch) const;
++	CBuilderSeat *GetDrivingSeatForThruster(CBuilderThruster *pThruster) const;
++	void EnterDrivingSeat(int ClientId, CBuilderSeat *pSeat);
++	void LeaveDrivingSeat(int ClientId, bool MovePlayerOut = true);
++	void TickDrivingSeat(int ClientId, class CCharacter *pChr);
++	bool IsDrivingSeatActive(int ClientId) const { return ClientId >= 0 && ClientId < MAX_CLIENTS && m_apPlayerDrivingSeat[ClientId] != nullptr; }
++	bool HandleDrivingSeatFire(int ClientId);
+     // 新增：门实体管理方法
+     void CreateDoorForBlock(CBuilderBlock* pBlock);
+     void RemoveDoorForBlock(CBuilderBlock* pBlock);

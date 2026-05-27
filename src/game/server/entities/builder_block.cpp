@@ -116,6 +116,8 @@ void CBuilderBlock::Tick()
 void CBuilderBlock::Snap(int SnappingClient)
 {
     CGameControllerBuilder* pCtrl = (CGameControllerBuilder*)GameServer()->m_pController;
+    if(pCtrl && pCtrl->IsBlockHiddenByHingeOverlay(this))
+        return;
     const bool SkipEntityClip = pCtrl && pCtrl->ShouldSkipEntityClipForBlockSnap(this, SnappingClient);
 
     if(m_State == STATE_PLACED)
@@ -167,6 +169,8 @@ void CBuilderBlock::Snap(int SnappingClient)
             return;
         if(NetworkClipped(SnappingClient))
             return;
+        if(!CanPlaceAt(m_Pos))
+            return;
 
     	if(m_BlockType == 3)
     		DrawSpeedupArrows(SnappingClient);
@@ -195,16 +199,18 @@ bool CBuilderBlock::CanPlaceAt(vec2 Pos)
     	if(pController && !pController->CanPlayerPlaceBlock(m_OwnerId))
     		return false;
     }
-    if(GameServer()->Collision()->TestBox(GridPos, TestSize))  
-        return false;  
-      
     // 检查与其他Builder方块的重叠（网格O(1)查找）
     CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
+    const bool IsHingeOverlayPlacement = pController && pController->CanPlaceHingeOverlayBlock(GridPos, m_OwnerId, m_BlockType);
+    if(GameServer()->Collision()->TestBox(GridPos, TestSize) && !IsHingeOverlayPlacement)
+        return false;
+
     if(pController)
     {
         CBuilderBlock* pExisting = pController->GetBlockAtPos(GridPos);
         if(pExisting && pExisting != this && pExisting->IsPlaced() && !pExisting->IsMarkedForDestroy()
-            && !pController->CanOverrideExistingBlock(GridPos, m_OwnerId))
+            && !pController->CanOverrideExistingBlock(GridPos, m_OwnerId)
+            && !IsHingeOverlayPlacement)
             return false;
 
         // Controller-level placement restriction (e.g. Breaking: only on freeze tiles)
@@ -270,9 +276,7 @@ void CBuilderBlock::OnPreviewUpdate(vec2 MousePos)
     if(distance(m_Pos, SnappedPos) < 8.0f)  
         return;  
       
-    // 检查是否可以放置在吸附位置  
-    if(CanPlaceAt(SnappedPos))  
-        m_Pos = SnappedPos;  
+    m_Pos = SnappedPos;  
 }  
   
 int CBuilderBlock::ConvertToGridX(float x) const  
@@ -388,7 +392,7 @@ std::vector<CBuilderBlock*> CBuilderBlock::FindAdjacentBlocks()
     static const int dy[] = {-1, 0, 1, 0};
     for(int i = 0; i < 4; i++)
     {
-        CBuilderBlock* pBlock = pController->GetBlockAtGrid(gx + dx[i], gy + dy[i]);
+        CBuilderBlock* pBlock = pController->GetBlockAtGridForType(gx + dx[i], gy + dy[i], selfBlockType);
         if(pBlock && pBlock->IsPlaced() && pBlock->GetBlockType() == selfBlockType)
             AdjacentBlocks.push_back(pBlock);
     }
@@ -420,7 +424,7 @@ AdjacentResult CBuilderBlock::FindAdjacentBlocksFast()
     static const int dy[] = {-1, 0, 1, 0};
     for(int i = 0; i < 4; i++)
     {
-        CBuilderBlock* pBlock = pController->GetBlockAtGrid(gx + dx[i], gy + dy[i]);
+        CBuilderBlock* pBlock = pController->GetBlockAtGridForType(gx + dx[i], gy + dy[i], selfBlockType);
         if(pBlock && pBlock->IsPlaced() && pBlock->GetBlockType() == selfBlockType)
             Result.Blocks[Result.Count++] = pBlock;
     }

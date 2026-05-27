@@ -3,11 +3,14 @@
 
 #include <game/server/entity.h>
 
+#include <set>
 #include <vector>
 
 class CPhysicalBlock;
 class CBuilderBlock;
 class CBuilderWinch;
+class CBuilderSeat;
+class CBuilderThruster;
 
 enum class ERopeAnchorType
 {
@@ -15,6 +18,8 @@ enum class ERopeAnchorType
 	GROUND,
 	BUILDER_BLOCK,
 	WINCH,
+	DRIVING_SEAT,
+	THRUSTER,
 	PHYSICAL_BLOCK,
 };
 
@@ -25,6 +30,8 @@ struct SBuilderRopeAnchor
 	CPhysicalBlock *m_pBlock = nullptr;
 	CBuilderBlock *m_pBuilderBlock = nullptr;
 	CBuilderWinch *m_pWinch = nullptr;
+	CBuilderSeat *m_pSeat = nullptr;
+	CBuilderThruster *m_pThruster = nullptr;
 	vec2 m_LocalPos = vec2(0.0f, 0.0f);
 	int m_BlockOwner = -1;
 	int m_BlockType = -1;
@@ -37,6 +44,7 @@ class CBuilderRope : public CEntity
 	int m_OwnerId;
 	SBuilderRopeAnchor m_AnchorA;
 	SBuilderRopeAnchor m_AnchorB;
+	float m_OriginalLength;
 	float m_RestLength;
 	std::vector<int> m_vPointIds;
 
@@ -44,6 +52,7 @@ class CBuilderRope : public CEntity
 	bool IsVisibleTo(int SnappingClient);
 	void EnsurePointIds(int Count);
 	void ApplyElasticForces(vec2 PosA, vec2 PosB);
+	bool ApplyAnchorForce(const SBuilderRopeAnchor &Anchor, vec2 Force);
 	std::vector<vec2> BuildVisualPoints(vec2 PosA, vec2 PosB) const;
 
 public:
@@ -56,10 +65,15 @@ public:
 	int GetOwnerId() const override { return m_OwnerId; }
 	bool IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit = nullptr) const;
 	float GetRestLength() const { return m_RestLength; }
+	float GetOriginalLength() const { return m_OriginalLength; }
+	float GetRestScale() const { return m_OriginalLength > 0.0f ? m_RestLength / m_OriginalLength : 1.0f; }
 	void SetRestLength(float Length);
+	void SetRestScale(float Scale);
 	void OnWinchDestroyed(CBuilderWinch *pWinch);
+	void OnBuilderBlockGroupPhysicalized(const std::set<CBuilderBlock *> &Group, CPhysicalBlock *pPhysicalBlock);
 
 	static bool GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos);
+	static bool MoveAnchorToPhysicalBlock(SBuilderRopeAnchor &Anchor, const std::set<CBuilderBlock *> &Group, CPhysicalBlock *pPhysicalBlock);
 };
 
 #endif // GAME_SERVER_ENTITIES_BUILDER_ROPE_H

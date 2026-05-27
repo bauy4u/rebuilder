@@ -1,0 +1,82 @@
+#ifndef GAME_SERVER_ENTITIES_BUILDER_ROPE_H
+#define GAME_SERVER_ENTITIES_BUILDER_ROPE_H
+
+#include <game/server/entity.h>
+
+#include <vector>
+
+class CPhysicalBlock;
+class CBuilderBlock;
+class CBuilderWinch;
+class CBuilderSeat;
+class CBuilderThruster;
+class CBuilderWheel;
+class CBuilderSuspension;
+
+enum class ERopeAnchorType
+{
+	NONE = 0,
+	GROUND,
+	BUILDER_BLOCK,
+	WINCH,
+	DRIVING_SEAT,
+	THRUSTER,
+	WHEEL,
+	SUSPENSION,
+	PHYSICAL_BLOCK,
+};
+
+struct SBuilderRopeAnchor
+{
+	ERopeAnchorType m_Type = ERopeAnchorType::NONE;
+	vec2 m_Pos = vec2(0.0f, 0.0f);
+	CPhysicalBlock *m_pBlock = nullptr;
+	CBuilderBlock *m_pBuilderBlock = nullptr;
+	CBuilderWinch *m_pWinch = nullptr;
+	CBuilderSeat *m_pSeat = nullptr;
+	CBuilderThruster *m_pThruster = nullptr;
+	CBuilderWheel *m_pWheel = nullptr;
+	CBuilderSuspension *m_pSuspension = nullptr;
+	vec2 m_LocalPos = vec2(0.0f, 0.0f);
+	int m_BlockOwner = -1;
+	int m_BlockType = -1;
+
+	bool IsValid() const { return m_Type != ERopeAnchorType::NONE; }
+};
+
+class CBuilderRope : public CEntity
+{
+	int m_OwnerId;
+	SBuilderRopeAnchor m_AnchorA;
+	SBuilderRopeAnchor m_AnchorB;
+	float m_OriginalLength;
+	float m_RestLength;
+	std::vector<int> m_vPointIds;
+
+	bool GetAnchorPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos) const;
+	bool IsVisibleTo(int SnappingClient);
+	void EnsurePointIds(int Count);
+	void ApplyElasticForces(vec2 PosA, vec2 PosB);
+	bool ApplyAnchorForce(const SBuilderRopeAnchor &Anchor, vec2 Force);
+	std::vector<vec2> BuildVisualPoints(vec2 PosA, vec2 PosB) const;
+
+public:
+	CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB);
+	~CBuilderRope() override;
+
+	void Reset() override { m_MarkedForDestroy = true; }
+	void Tick() override;
+	void Snap(int SnappingClient) override;
+	int GetOwnerId() const override { return m_OwnerId; }
+	bool IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit = nullptr) const;
+	float GetRestLength() const { return m_RestLength; }
+	float GetOriginalLength() const { return m_OriginalLength; }
+	float GetRestScale() const { return m_OriginalLength > 0.0f ? m_RestLength / m_OriginalLength : 1.0f; }
+	void SetRestLength(float Length);
+	void SetRestScale(float Scale);
+	void OnWinchDestroyed(CBuilderWinch *pWinch);
+
+	static bool GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos);
+};
+
+#endif // GAME_SERVER_ENTITIES_BUILDER_ROPE_H

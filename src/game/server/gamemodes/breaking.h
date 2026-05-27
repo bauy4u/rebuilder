@@ -26,8 +26,6 @@ private:
 
 	STeamRenderCache m_aTeamRenderCache[NUM_DDRACE_TEAMS];
 	int m_TeamRenderUpdateCursor;
-	bool m_aPlayerBuildToolsEnabled[MAX_CLIENTS];
-
 	// 首次 Tick 标记
 	bool m_bInitialized;
 
@@ -67,7 +65,6 @@ public:
 	bool CanOverrideExistingBlock(vec2 GridPos, int ClientId) override;
 	bool ShouldDestroyBlockOnDemolish() override { return false; }
 	bool CanDemolishBlockAt(vec2 Pos, int ClientId) override;
-	bool AreBuildToolsEnabled(int ClientId) const override;
 	bool AllowBlockSelection(int ClientId) const override { return false; }
 	bool OnWeaponFire(class CCharacter *pChr, int Weapon, vec2 Direction, vec2 ProjStartPos) override { return false; }
 	void HandlePlayerBroadcast(int ClientId) override;

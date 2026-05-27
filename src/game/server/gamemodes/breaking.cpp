@@ -363,13 +363,6 @@ bool CGameControllerBreaking::CanDemolishBlockAt(vec2 Pos, int ClientId)
 	return (GetBlockMask(Pos) & (1ULL << Team)) != 0;
 }
 
-bool CGameControllerBreaking::AreBuildToolsEnabled(int ClientId) const
-{
-	if(ClientId < 0 || ClientId >= MAX_CLIENTS)
-		return false;
-	return m_aPlayerBuildToolsEnabled[ClientId];
-}
-
 void CGameControllerBreaking::HandlePlayerBroadcast(int ClientId)
 {
 	if(!AreBuildToolsEnabled(ClientId))

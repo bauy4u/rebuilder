@@ -33,7 +33,10 @@ public:
 
 	vec2 GetAttachPos() const;
 	void AttachToPhysicalBlock(CPhysicalBlock *pBlock);
-	bool IsAttachedToPhysicalBlock() const { return m_pAttachedBlock != nullptr; }
+	void DetachFromPhysicalBlock(vec2 AttachPos);
+	CPhysicalBlock *GetAttachedPhysicalBlock() const;
+	bool IsAttachedToPhysicalBlock() const { return GetAttachedPhysicalBlock() != nullptr; }
+	bool ApplyRopeForce(vec2 Force);
 	bool CanBindRope() const;
 	void BindRope(CBuilderRope *pRope);
 	void UnbindRope(CBuilderRope *pRope);

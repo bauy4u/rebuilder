@@ -28,6 +28,8 @@ class CPhysicalBlock : public CEntity
 	bool m_aHasLastCharacterPos[MAX_CLIENTS];
 	vec2 m_aHookLocalPos[MAX_CLIENTS];
 	bool m_aHookedByCharacter[MAX_CLIENTS];
+	int m_LastThrusterImpulseTick;
+	int m_ThrusterImpulsesThisTick;
 
 	void InitializeShape(const std::vector<vec2> &vLocalCells);
 	bool HasLocalCellAt(vec2 LocalCell) const;
@@ -85,12 +87,15 @@ public:
 	vec2 GetVelocity() const { return m_Vel; }
 	void SetVelocity(vec2 Vel) { m_Vel = Vel; }
 	vec2 GetSize() const { return m_Size; }
+	float GetAngle() const { return m_Angle; }
 	int GetBlockType() const { return m_BlockType; }
+	const std::vector<vec2> &GetLocalCells() const { return m_vLocalCells; }
 	bool BlocksFlowAtGrid(int gx, int gy) const;
 	bool IntersectRopeSegment(vec2 From, vec2 To, vec2 *pOutHit) const;
 	vec2 WorldToLocalAnchor(vec2 Pos) const;
 	vec2 LocalAnchorToWorld(vec2 Local) const;
 	void ApplyRopeForce(vec2 LocalAnchor, vec2 Force);
+	void ApplyThrusterForce(vec2 LocalAnchor, vec2 Direction, float ForceScale);
 };
 
 #endif // GAME_SERVER_ENTITIES_PHYSICAL_BLOCK_H

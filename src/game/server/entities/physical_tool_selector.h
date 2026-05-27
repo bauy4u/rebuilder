@@ -10,10 +10,15 @@ class CPhysicalToolSelector : public CPreviewableEntity
 	bool m_IsHovered;
 	bool m_LastFireState;
 	int m_Tool;
+	vec2 m_BasePos;
 	std::vector<int> m_vLaserIds;
 
 	void EnsureLaserIds(int Count);
 	void DrawWinchIcon(int SnappingClient);
+	void DrawSeatIcon(int SnappingClient);
+	void DrawThrusterIcon(int SnappingClient);
+	void DrawWheelIcon(int SnappingClient);
+	void DrawHingeIcon(int SnappingClient);
 
 public:
 	CPhysicalToolSelector(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int Tool);

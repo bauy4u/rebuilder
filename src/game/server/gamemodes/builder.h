@@ -16,6 +16,12 @@ class CBlockSelector;
 class CDoor;
 class CFlowingFreeze;
 class CBuilderWinch;
+class CBuilderSeat;
+class CBuilderThruster;
+class CBuilderWheel;
+class CBuilderHinge;
+class CBuilderWire;
+class CPhysicalBlock;
 
 
   
@@ -29,20 +35,32 @@ enum ESelectionStage
 	SELECTSTAGE_ROPE_STYLE = 4,
 	SELECTSTAGE_WINCH_LENGTH = 5,
 	SELECTSTAGE_PHYSICAL_TOOL = 6,
+	SELECTSTAGE_THRUSTER_DIRECTION = 7,
 };
 
 enum EPhysicalTool
 {
 	PHYSICALTOOL_WINCH = 0,
+	PHYSICALTOOL_SEAT = 1,
+	PHYSICALTOOL_THRUSTER = 2,
+	PHYSICALTOOL_WHEEL = 3,
+	PHYSICALTOOL_HINGE = 4,
 	NUM_PHYSICALTOOLS,
 };
 
-enum ERopeStyle
+enum ERopeToolMode
 {
-	ROPESTYLE_FREEZE = 0,
-	ROPESTYLE_DOOR = 1,
-	ROPESTYLE_SHOTGUN = 2,
+	ROPETOOLMODE_ROPE = 0,
+	ROPETOOLMODE_WIRE = 1,
 	NUM_ROPESTYLES,
+};
+
+enum EDrivingSeatMode
+{
+	DRIVINGSEAT_NONE = 0,
+	DRIVINGSEAT_MENU,
+	DRIVINGSEAT_WINCH,
+	DRIVINGSEAT_THRUSTER,
 };
 
 class CGameControllerBuilder : public CGameControllerDDRace  
@@ -50,6 +68,7 @@ class CGameControllerBuilder : public CGameControllerDDRace
 protected:  
     // 跟踪每个玩家的当前武器状态  
     int m_aPlayerLastWeapon[MAX_CLIENTS];  
+	bool m_aPlayerBuildToolsEnabled[MAX_CLIENTS];
     bool m_aPlayerInBuildMode[MAX_CLIENTS];  
     bool m_aPlayerInDemolishMode[MAX_CLIENTS];
 	int m_aPlayerSelectionStage[MAX_CLIENTS];
@@ -70,6 +89,15 @@ protected:
 	int m_aPlayerRopeStyle[MAX_CLIENTS];
 	CBuilderWinch *m_apPlayerOperatingWinch[MAX_CLIENTS];
 	int m_aPlayerPhysicalTool[MAX_CLIENTS];
+	CBuilderSeat *m_apPlayerDrivingSeat[MAX_CLIENTS];
+	CBuilderThruster *m_apPlayerOperatingThruster[MAX_CLIENTS];
+	int m_aPlayerDrivingSeatMode[MAX_CLIENTS];
+	int m_aPlayerDrivingSeatSelectedIndex[MAX_CLIENTS];
+	int m_aPlayerDrivingSeatMarkerId[MAX_CLIENTS];
+	int m_aPlayerPrevHookInput[MAX_CLIENTS];
+	int m_aPlayerPrevJumpInput[MAX_CLIENTS];
+	vec2 m_aPlayerThrusterDirection[MAX_CLIENTS];
+	vec2 m_aPlayerPendingThrusterDirection[MAX_CLIENTS];
 	
 
     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
@@ -110,12 +138,18 @@ protected:
 
     // 网格空间索引 (Phase 1)
     std::unordered_map<uint64_t, CBuilderBlock*> m_BlockGrid;
+	std::unordered_map<uint64_t, CBuilderBlock*> m_HingeBaseBlockGrid;
+	std::unordered_map<uint64_t, CBuilderBlock*> m_HingeOverlayBlockGrid;
+	std::unordered_map<uint64_t, CBuilderHinge*> m_HingeGrid;
     std::unordered_map<uint64_t, CFlowingFreeze*> m_FlowingFreezeGrid;
+	std::unordered_map<CBuilderSeat*, std::vector<CBuilderWinch*>> m_SeatWinchConnections;
+	std::unordered_map<CBuilderWinch*, CBuilderSeat*> m_WinchSeatConnection;
+	std::unordered_map<CBuilderSeat*, std::vector<CBuilderThruster*>> m_SeatThrusterConnections;
+	std::unordered_map<CBuilderThruster*, CBuilderSeat*> m_ThrusterSeatConnection;
 
 
     // 分帧处理常量 (Phase 6)
     static constexpr int MAX_DIRTY_BLOCKS_PER_TICK = 2;
-    static constexpr int MAX_FLOWING_FREEZE_CELLS = 512;
 
 
 
@@ -140,12 +174,21 @@ public:
 	void CreatePhysicalToolPreview(int ClientId);
 	void ClearPlayerPreviewEntities(int ClientId);
 	void OnPreviewEntityDestroyed(int ClientId, class CPreviewableEntity *pEntity);
-	virtual bool AreBuildToolsEnabled(int ClientId) const { return true; }
+	virtual bool AreBuildToolsEnabled(int ClientId) const;
 	virtual bool AllowBlockSelection(int ClientId) const { return true; }
 	bool OnWeaponFire(class CCharacter *pChr, int Weapon, vec2 Direction, vec2 ProjStartPos) override;
 
-    virtual bool OnBuilderBlockPlaced(int ClientId, vec2 Pos, class CBuilderBlock* pBlock);
+	virtual bool OnBuilderBlockPlaced(int ClientId, vec2 Pos, class CBuilderBlock* pBlock);
 	virtual bool OnBuilderWinchPlaced(int ClientId, vec2 Pos, CBuilderWinch *pWinch);
+	virtual bool OnBuilderSeatPlaced(int ClientId, vec2 Pos, CBuilderSeat *pSeat);
+	virtual bool OnBuilderThrusterPlaced(int ClientId, vec2 Pos, CBuilderThruster *pThruster);
+	virtual bool OnBuilderWheelPlaced(int ClientId, vec2 Pos, CBuilderWheel *pWheel);
+	virtual bool OnBuilderHingePlaced(int ClientId, vec2 Pos, CBuilderHinge *pHinge);
+	void OnBuilderSeatDestroyed(CBuilderSeat *pSeat);
+	void OnBuilderWinchDestroyed(CBuilderWinch *pWinch);
+	void OnBuilderThrusterDestroyed(CBuilderThruster *pThruster);
+	void OnBuilderWheelDestroyed(CBuilderWheel *pWheel);
+	void OnBuilderHingeDestroyed(CBuilderHinge *pHinge);
 
     // 拆除模式管理方法  
     void EnterDemolishMode(int ClientId);  
@@ -165,9 +208,11 @@ public:
 	virtual bool GetBlockRenderForSnap(CBuilderBlock *pBlock, int SnappingClient, std::vector<std::pair<vec2, vec2>> &OutEdges, bool &OutDrawIndividual);
 	virtual bool CanPlaceBlockAt(vec2 Pos, int ClientId) const { return true; }
 	virtual bool CanOverrideExistingBlock(vec2 GridPos, int ClientId) { return false; }
+	bool CanPlaceHingeOverlayBlock(vec2 GridPos, int ClientId, int BlockType);
 	virtual bool ShouldDestroyBlockOnDemolish() { return true; }
 	virtual bool CanDemolishBlockAt(vec2 Pos, int ClientId) { return true; }
     void HandleF3Input(int ClientId);  
+	void HandleF4Input(int ClientId);
 	bool IsInSelectionMode(int ClientId) const;
     // 方块选择模式管理方法  
     void EnterSelectionMode(int ClientId);  
@@ -190,6 +235,7 @@ public:
     void SendImmediateBroadcast(int ClientId);
 
 	void ClearPlayerBlocks(int ClientId);
+	void ClearPlayerBuildEntities(int ClientId);
 	void DecrementPlayerBlockCount(int ClientId) { if(ClientId >= 0 && ClientId < MAX_CLIENTS && m_aPlayerBlockCount[ClientId] > 0) m_aPlayerBlockCount[ClientId]--; }
 	void IncrementPlayerBlockCount(int ClientId) { if(ClientId >= 0 && ClientId < MAX_CLIENTS) m_aPlayerBlockCount[ClientId]++; }
     bool CanPlayerPlaceBlock(int ClientId) const { return GetPlayerBlockCount(ClientId) < MAX_BLOCKS_PER_PLAYER; }
@@ -216,15 +262,52 @@ public:
     CBuilderBlock *IntersectActivatableBlock(int ClientId, vec2 From, vec2 To);
     bool ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks = nullptr);
     bool ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks = nullptr);
+	class CPhysicalBlock *IntersectPhysicalBlock(int ClientId, vec2 From, vec2 To, vec2 *pOutHit = nullptr);
+	bool TryDephysicalizeBlock(int ClientId, class CPhysicalBlock *pBlock, int *pRestoredBlocks = nullptr);
+	bool FindDephysicalizeRestoreCells(int ClientId, class CPhysicalBlock *pBlock, vec2 *pOutAnchor, std::vector<vec2> *pvOutCells);
+	bool CanRestorePhysicalShapeAt(int ClientId, class CPhysicalBlock *pBlock, vec2 AnchorPos, std::vector<vec2> *pvOutCells);
+	vec2 SnapToBuilderGrid(vec2 Pos) const;
     bool IntersectSegmentBox(vec2 From, vec2 To, vec2 Center, vec2 Size, float *pOutFraction) const;
 	bool GetRopeAimTarget(int ClientId, SBuilderRopeAnchor *pAnchor, char *pLabel, int LabelSize);
 	bool GetRopeAimTargetFromCharacter(class CCharacter *pChr, SBuilderRopeAnchor *pAnchor, char *pLabel, int LabelSize);
+	bool GetWireAimTargetFromCharacter(class CCharacter *pChr, SBuilderRopeAnchor *pAnchor, char *pLabel, int LabelSize);
 	bool HandleRopeToolFire(class CCharacter *pChr, vec2 Direction, vec2 ProjStartPos);
+	bool HandleWireToolFire(class CCharacter *pChr, vec2 Direction, vec2 ProjStartPos);
 	bool HandleRopeHammerFire(class CCharacter *pChr, vec2 Direction, vec2 ProjStartPos);
 	bool HandlePhysicalToolFire(class CCharacter *pChr, vec2 Direction, vec2 ProjStartPos);
-	bool WouldRopeStartEmbedded(const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB);
+	int CountBuilderRopes(int OwnerId = -1) const;
+	bool CanCreateBuilderRope(int ClientId, bool Notify);
+	int CountPhysicalGroups(int OwnerId = -1) const;
+	bool CanCreatePhysicalGroup(int ClientId, bool Notify);
 	CBuilderWinch *FindUsableWinchNear(int ClientId, vec2 Pos);
 	void AttachNearbyWinchesToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
+	CBuilderSeat *FindUsableSeatNear(int ClientId, vec2 Pos, bool RequireAttached = true);
+	void AttachNearbySeatsToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
+	void AttachNearbyThrustersToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
+	void AttachNearbyWheelsToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
+	void AttachNearbyHingesToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
+	void RefreshBuilderBlockAnchorsToPhysicalBlock(const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
+	bool ConnectSeatToWinch(int ClientId, CBuilderSeat *pSeat, CBuilderWinch *pWinch);
+	bool ConnectSeatToThruster(int ClientId, CBuilderSeat *pSeat, CBuilderThruster *pThruster);
+	void RemoveSeatConnections(CBuilderSeat *pSeat);
+	void RemoveWinchSeatConnection(CBuilderWinch *pWinch);
+	void RemoveThrusterSeatConnection(CBuilderThruster *pThruster);
+	std::vector<CBuilderWinch *> *PruneSeatWinchConnections(CBuilderSeat *pSeat, int ClientId);
+	const std::vector<CBuilderWinch *> *GetSeatWinchConnections(CBuilderSeat *pSeat) const;
+	std::vector<CBuilderThruster *> *PruneSeatThrusterConnections(CBuilderSeat *pSeat, int ClientId);
+	const std::vector<CBuilderThruster *> *GetSeatThrusterConnections(CBuilderSeat *pSeat) const;
+	bool IsWinchConnectedToSeat(CBuilderWinch *pWinch) const { return m_WinchSeatConnection.find(pWinch) != m_WinchSeatConnection.end(); }
+	bool IsThrusterConnectedToSeat(CBuilderThruster *pThruster) const { return m_ThrusterSeatConnection.find(pThruster) != m_ThrusterSeatConnection.end(); }
+	CBuilderSeat *GetDrivingSeatForWinch(CBuilderWinch *pWinch) const;
+	CBuilderSeat *GetDrivingSeatForThruster(CBuilderThruster *pThruster) const;
+	bool ShouldShowBuilderWire(int SnappingClient, int OwnerId);
+	void EnterDrivingSeat(int ClientId, CBuilderSeat *pSeat);
+	void LeaveDrivingSeat(int ClientId, bool MovePlayerOut = true);
+	void TickDrivingSeat(int ClientId, class CCharacter *pChr);
+	bool IsDrivingSeatActive(int ClientId) const { return ClientId >= 0 && ClientId < MAX_CLIENTS && m_apPlayerDrivingSeat[ClientId] != nullptr; }
+	bool HandleDrivingSeatFire(int ClientId);
+	bool GetDrivingSeatSelectedSuitePos(int ClientId, vec2 *pOutPos) const;
+	void SnapDrivingSeatSelectedSuiteMarker(int SnappingClient);
     // 新增：门实体管理方法
     void CreateDoorForBlock(CBuilderBlock* pBlock);
     void RemoveDoorForBlock(CBuilderBlock* pBlock);
@@ -232,10 +315,19 @@ public:
     CDoor* GetDoorForBlock(CBuilderBlock* pBlock);
 
     // 网格空间索引方法 (Phase 1)
-    void RegisterBlock(CBuilderBlock* pBlock);
-    void UnregisterBlock(CBuilderBlock* pBlock);
+	void RegisterBlock(CBuilderBlock* pBlock);
+	void UnregisterBlock(CBuilderBlock* pBlock);
     CBuilderBlock* GetBlockAtGrid(int gx, int gy);
+	CBuilderBlock* GetBlockAtGridForType(int gx, int gy, int BlockType);
     CBuilderBlock* GetBlockAtPos(vec2 Pos);
+	CBuilderBlock* GetHingeBaseBlockAtGrid(int gx, int gy);
+	CBuilderBlock* GetHingeOverlayBlockAtGrid(int gx, int gy);
+	CBuilderHinge* GetHingeAtGrid(int gx, int gy);
+	bool IsBlockHiddenByHingeOverlay(CBuilderBlock *pBlock) const;
+	bool IsPhysicalizedHingeAt(vec2 Pos) const;
+	void RegisterHinge(CBuilderHinge *pHinge, CBuilderBlock *pBaseBlock);
+	void UnregisterHinge(CBuilderHinge *pHinge);
+	bool DemolishTopHingeLayer(int ClientId, vec2 Pos);
     void RegisterFlowingFreeze(CFlowingFreeze *pFreeze);
     void UnregisterFlowingFreeze(CFlowingFreeze *pFreeze);
     CFlowingFreeze *GetFlowingFreezeAtGrid(int gx, int gy);

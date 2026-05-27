@@ -1,0 +1,147 @@
+#include "physical_tool_selector.h"
+
+#include <game/generated/protocol.h>
+#include <game/server/entities/character.h>
+#include <game/server/gamecontext.h>
+#include <game/server/gamemodes/builder.h>
+#include <game/server/player.h>
+
+#include <cmath>
+
+CPhysicalToolSelector::CPhysicalToolSelector(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int Tool) :
+	CPreviewableEntity(pGameWorld, CGameWorld::ENTTYPE_PICKUP, Pos, OwnerId, vec2(64.0f, 64.0f)),
+	m_IsHovered(false),
+	m_LastFireState(false),
+	m_Tool(Tool),
+	m_BasePos(Pos)
+{
+	if(m_Tool < 0 || m_Tool >= NUM_PHYSICALTOOLS)
+		m_Tool = PHYSICALTOOL_WINCH;
+	m_ProximityRadius = 32.0f;
+	SetShowToAllClients(false);
+}
+
+CPhysicalToolSelector::~CPhysicalToolSelector()
+{
+	for(int Id : m_vLaserIds)
+		Server()->SnapFreeId(Id);
+}
+
+void CPhysicalToolSelector::EnsureLaserIds(int Count)
+{
+	while((int)m_vLaserIds.size() < Count)
+		m_vLaserIds.push_back(Server()->SnapNewId());
+	while((int)m_vLaserIds.size() > Count)
+	{
+		Server()->SnapFreeId(m_vLaserIds.back());
+		m_vLaserIds.pop_back();
+	}
+}
+
+void CPhysicalToolSelector::Tick()
+{
+	CPlayer *pPlayer = GameServer()->m_apPlayers[m_OwnerId];
+	if(!pPlayer || !pPlayer->GetCharacter())
+		return;
+
+	const float t = Server()->Tick() / (float)Server()->TickSpeed();
+	m_Pos = m_BasePos + vec2(0.0f, sinf(t * 4.0f) * 6.0f);
+
+	const vec2 MousePos = CalculateMouseWorldPosition(pPlayer->GetCharacter());
+	const bool WasHovered = m_IsHovered;
+	m_IsHovered = IsMouseOverEntity(MousePos);
+	if(WasHovered != m_IsHovered)
+	{
+		if(CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController))
+			pController->SendImmediateBroadcast(m_OwnerId);
+	}
+
+	const bool CurrentFireState = (pPlayer->GetCharacter()->GetCore().m_Input.m_Fire & 1);
+	if(m_IsHovered && CurrentFireState && !m_LastFireState)
+	{
+		if(CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController))
+		{
+			pController->OnPhysicalToolSelected(m_OwnerId, m_Tool);
+			m_MarkedForDestroy = true;
+			return;
+		}
+	}
+	m_LastFireState = CurrentFireState;
+}
+
+void CPhysicalToolSelector::Snap(int SnappingClient)
+{
+	if(NetworkClipped(SnappingClient) || SnappingClient != m_OwnerId)
+		return;
+	if(m_Tool == PHYSICALTOOL_SEAT)
+		DrawSeatIcon(SnappingClient);
+	else if(m_Tool == PHYSICALTOOL_THRUSTER)
+		DrawThrusterIcon(SnappingClient);
+	else
+		DrawWinchIcon(SnappingClient);
+}
+
+void CPhysicalToolSelector::DrawWinchIcon(int SnappingClient)
+{
+	EnsureLaserIds(6);
+
+	const int Ver = GameServer()->GetClientVersion(SnappingClient);
+	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
+	const int Color = m_IsHovered ? 0xFFFFFF : 0xD0D0D0;
+	const float Time = Server()->Tick() / (float)Server()->TickSpeed();
+	const float TwoPi = 6.28318530718f;
+
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[0], m_Pos, m_Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	for(int i = 0; i < 5; i++)
+	{
+		const float Angle = Time * 2.8f + i * TwoPi / 5.0f;
+		const vec2 Radial = vec2(cosf(Angle), sinf(Angle));
+		const vec2 Tangent = vec2(-Radial.y, Radial.x);
+		const vec2 PelletPos = m_Pos + Radial * 23.0f;
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[1 + i], PelletPos, PelletPos + Tangent,
+			Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+	}
+}
+
+void CPhysicalToolSelector::DrawSeatIcon(int SnappingClient)
+{
+	EnsureLaserIds(2);
+
+	const int Ver = GameServer()->GetClientVersion(SnappingClient);
+	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
+	const int Color = m_IsHovered ? 0xFFFFFF : 0x66CCFF;
+
+	const vec2 SeatJoint = m_Pos + vec2(-14.0f, 13.0f);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[0], SeatJoint, m_Pos + vec2(18.0f, 13.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[1], SeatJoint, m_Pos + vec2(-25.0f, -18.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+}
+
+void CPhysicalToolSelector::DrawThrusterIcon(int SnappingClient)
+{
+	EnsureLaserIds(8);
+
+	const int Ver = GameServer()->GetClientVersion(SnappingClient);
+	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
+	const int Color = m_IsHovered ? 0xFFFFFF : 0xFFCC66;
+
+	const vec2 LongA = m_Pos + vec2(-22.0f, -16.0f);
+	const vec2 LongB = m_Pos + vec2(-22.0f, 16.0f);
+	const vec2 ShortA = m_Pos + vec2(18.0f, -8.0f);
+	const vec2 ShortB = m_Pos + vec2(18.0f, 8.0f);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[0], LongA, LongB, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[1], LongA, ShortA, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[2], LongB, ShortB, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[3], ShortA, ShortB, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+
+	const vec2 Corners[] = {LongA, LongB, ShortB, ShortA};
+	for(int i = 0; i < 4; i++)
+	{
+		vec2 CornerDir = Corners[i] - m_Pos;
+		if(length_squared(CornerDir) > 0.0001f)
+			CornerDir = normalize(CornerDir);
+		else
+			CornerDir = vec2(1.0f, 0.0f);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4 + i], Corners[i], Corners[i] + CornerDir,
+			Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	}
+}
