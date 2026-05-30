@@ -22,6 +22,8 @@ const BlockTypeConfig CBuilderBlock::s_BlockConfigs[] = {
      []() { return std::make_unique<CNohookBlockBehavior>(); }}, 
 	{3, "SPEEDUP", "加速箭头", TILE_AIR, false, LASERTYPE_RIFLE, 0xFFFF00,
 	 []() { return std::make_unique<CSpeedupBlockBehavior>(); }},
+	{4, "WEIGHT", "测量上方重量的压力板", TILE_STOPA, true, LASERTYPE_RIFLE, 0x66CCFF,
+	 []() { return std::make_unique<CNohookBlockBehavior>(); }},
 };  
   
 const int CBuilderBlock::s_NumBlockTypes = sizeof(s_BlockConfigs) / sizeof(s_BlockConfigs[0]);

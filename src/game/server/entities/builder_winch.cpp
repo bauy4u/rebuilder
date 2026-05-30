@@ -20,7 +20,8 @@ CBuilderWinch::CBuilderWinch(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, bool
 	CPreviewableEntity(pGameWorld, CGameWorld::ENTTYPE_PICKUP, Pos, OwnerId, vec2(28.0f, 28.0f)),
 	m_pAttachedBlock(nullptr),
 	m_pRope(nullptr),
-	m_LocalPos(0.0f, 0.0f)
+	m_LocalPos(0.0f, 0.0f),
+	m_SignalStrength(0)
 {
 	m_ProximityRadius = 20.0f;
 	SetShowToAllClients(false);
@@ -167,6 +168,23 @@ bool CBuilderWinch::IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit) const
 	return true;
 }
 
+void CBuilderWinch::SetSignalStrength(int Strength)
+{
+	m_SignalStrength = std::clamp(Strength, 0, 100);
+}
+
+void CBuilderWinch::ApplySignalControl()
+{
+	CBuilderRope *pRope = GetRope();
+	if(!pRope)
+		return;
+	const float TargetScale = 2.0f - (m_SignalStrength / 100.0f) * 1.98f;
+	const float CurrentScale = pRope->GetRestScale();
+	const float Step = 0.035f;
+	const float Delta = std::clamp(TargetScale - CurrentScale, -Step, Step);
+	pRope->SetRestScale(CurrentScale + Delta);
+}
+
 void CBuilderWinch::Tick()
 {
 	if(m_State == STATE_PREVIEW)
@@ -194,6 +212,8 @@ void CBuilderWinch::Tick()
 	}
 	if(m_pRope && m_pRope->IsMarkedForDestroy())
 		m_pRope = nullptr;
+	if(m_SignalStrength > 0)
+		ApplySignalControl();
 }
 
 void CBuilderWinch::DrawWinch(int SnappingClient, bool Preview)
@@ -205,13 +225,14 @@ void CBuilderWinch::DrawWinch(int SnappingClient, bool Preview)
 	const int Ver = GameServer()->GetClientVersion(SnappingClient);
 	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
 	const int Color = Preview ? 0xFFFFFF : (HasUsableRope() ? 0x66CCFF : 0xD0D0D0);
-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], Pos, Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	const int LaserType = PreviewAwareLaserType(Preview, LASERTYPE_RIFLE);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], Pos, Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LaserType, 0, Color);
 
 	vec2 MountDir;
 	if(FindMountDirection(&MountDir))
-		GameServer()->SnapLaserObject(Ctx, m_LaserIds[1], Pos, Pos + MountDir * 15.0f, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_LaserIds[1], Pos, Pos + MountDir * 15.0f, Server()->Tick(), -1, LaserType, 0, Color);
 	if(SeatConnected)
-		GameServer()->SnapLaserObject(Ctx, m_LaserIds[2], Pos + vec2(0.0f, -13.0f), Pos + vec2(1.0f, -13.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0x66CCFF);
+		GameServer()->SnapLaserObject(Ctx, m_LaserIds[2], Pos + vec2(0.0f, -13.0f), Pos + vec2(1.0f, -13.0f), Server()->Tick(), -1, LaserType, 0, 0x66CCFF);
 }
 
 void CBuilderWinch::Snap(int SnappingClient)

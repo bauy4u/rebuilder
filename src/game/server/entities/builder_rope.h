@@ -11,6 +11,8 @@ class CBuilderBlock;
 class CBuilderWinch;
 class CBuilderSeat;
 class CBuilderThruster;
+class CBuilderSignal;
+class CBuilderHinge;
 
 enum class ERopeAnchorType
 {
@@ -20,6 +22,8 @@ enum class ERopeAnchorType
 	WINCH,
 	DRIVING_SEAT,
 	THRUSTER,
+	SIGNAL,
+	HINGE,
 	PHYSICAL_BLOCK,
 };
 
@@ -32,6 +36,8 @@ struct SBuilderRopeAnchor
 	CBuilderWinch *m_pWinch = nullptr;
 	CBuilderSeat *m_pSeat = nullptr;
 	CBuilderThruster *m_pThruster = nullptr;
+	CBuilderSignal *m_pSignal = nullptr;
+	CBuilderHinge *m_pHinge = nullptr;
 	vec2 m_LocalPos = vec2(0.0f, 0.0f);
 	int m_BlockOwner = -1;
 	int m_BlockType = -1;

@@ -122,12 +122,7 @@ void CBuilderWheel::Tick()
 	}
 	if(m_pAttachedBlock)
 	{
-		if(m_LastPhysicsTick != Server()->Tick())
-		{
-			const vec2 RestPos = m_pAttachedBlock->LocalAnchorToWorld(m_LocalPos);
-			if(distance(m_Pos, RestPos) > 48.0f)
-				m_Pos = RestPos;
-		}
+		m_Pos = m_pAttachedBlock->LocalAnchorToWorld(m_LocalPos);
 		const float HorizontalSpeed = m_pAttachedBlock->GetVelocity().x;
 		if(m_LastPhysicsTick != Server()->Tick() && absolute(HorizontalSpeed) > 0.08f)
 			m_SpinAngle = std::fmod(m_SpinAngle + HorizontalSpeed / maximum(GetWheelRadius(), 1.0f), 6.28318530718f);
@@ -168,6 +163,7 @@ void CBuilderWheel::DrawWheel(int SnappingClient, bool Preview)
 	const int Ver = GameServer()->GetClientVersion(SnappingClient);
 	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
 	const int Color = Preview ? 0xFFFFFF : (IsAttachedToPhysicalBlock() ? 0xA6E36A : 0x808080);
+	const int LaserType = PreviewAwareLaserType(Preview, LASERTYPE_RIFLE);
 	constexpr int Segments = 12;
 	const float Radius = 14.0f;
 	const float Spin = Preview ? 0.0f : m_SpinAngle;
@@ -178,9 +174,9 @@ void CBuilderWheel::DrawWheel(int SnappingClient, bool Preview)
 		GameServer()->SnapLaserObject(Ctx, m_LaserIds[i],
 			Pos + vec2(cosf(A), sinf(A)) * Radius,
 			Pos + vec2(cosf(B), sinf(B)) * Radius,
-			Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+			Server()->Tick(), -1, LaserType, 0, Color);
 	}
-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[12], Pos, Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[12], Pos, Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LaserType, 0, Color);
 }
 
 void CBuilderWheel::Snap(int SnappingClient)

@@ -57,26 +57,6 @@ static vec2 ClampVectorLength(vec2 Value, float MaxLength)
 	return Value * (MaxLength / Len);
 }
 
-static vec2 WheelSuspensionAxisFromLocalAnchor(const std::vector<vec2> &vLocalCells, vec2 LocalAnchor)
-{
-	vec2 Delta = LocalAnchor;
-	float BestDistSq = std::numeric_limits<float>::max();
-	for(vec2 Cell : vLocalCells)
-	{
-		const float DistSq = length_squared(LocalAnchor - Cell);
-		if(DistSq < BestDistSq)
-		{
-			BestDistSq = DistSq;
-			Delta = LocalAnchor - Cell;
-		}
-	}
-	if(length_squared(Delta) <= 0.0001f)
-		return vec2(0.0f, 1.0f);
-	if(absolute(Delta.x) > absolute(Delta.y))
-		return vec2(Delta.x > 0.0f ? 1.0f : -1.0f, 0.0f);
-	return vec2(0.0f, Delta.y > 0.0f ? 1.0f : -1.0f);
-}
-
 CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int BlockType) :
 	CPhysicalBlock(pGameWorld, Pos, OwnerId, BlockType, std::vector<vec2>{vec2(0.0f, 0.0f)})
 {
@@ -1478,15 +1458,65 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	struct SHingeJointCacheEntry
 	{
 		b2RevoluteJoint *m_pJoint;
+		b2Body *m_pProxyBody;
 		CPhysicalBlock *m_pBlockA;
 		CPhysicalBlock *m_pBlockB;
+		CPhysicalBlock *m_pBaseBlock;
+		CPhysicalBlock *m_pDrivenBlock;
 		bool m_StaticAnchor;
+		bool m_Controlled;
+		bool m_UsesProxy;
 	};
-	struct SWheelJointCacheEntry
+	struct SNoCollideBlockPair
 	{
-		b2Body *m_pBody;
-		b2WheelJoint *m_pJoint;
-		CPhysicalBlock *m_pBlock;
+		uintptr_t m_A;
+		uintptr_t m_B;
+
+		bool operator==(const SNoCollideBlockPair &Other) const
+		{
+			return m_A == Other.m_A && m_B == Other.m_B;
+		}
+	};
+	struct SNoCollideBlockPairHash
+	{
+		std::size_t operator()(const SNoCollideBlockPair &Pair) const
+		{
+			return (std::size_t)(Pair.m_A ^ (Pair.m_B * 1099511628211ULL));
+		}
+	};
+	auto MakeNoCollidePair = [](CPhysicalBlock *pA, CPhysicalBlock *pB) {
+		uintptr_t A = reinterpret_cast<uintptr_t>(pA);
+		uintptr_t B = reinterpret_cast<uintptr_t>(pB);
+		if(A > B)
+			std::swap(A, B);
+		return SNoCollideBlockPair{A, B};
+	};
+	struct SBuilderContactFilter : public b2ContactFilter
+	{
+		std::unordered_set<SNoCollideBlockPair, SNoCollideBlockPairHash> m_NoCollideBlockPairs;
+
+		bool ShouldCollide(b2Fixture *pFixtureA, b2Fixture *pFixtureB) override
+		{
+			b2Body *pBodyA = pFixtureA->GetBody();
+			b2Body *pBodyB = pFixtureB->GetBody();
+			CPhysicalBlock *pBlockA = pBodyA ? reinterpret_cast<CPhysicalBlock *>(pBodyA->GetUserData().pointer) : nullptr;
+			CPhysicalBlock *pBlockB = pBodyB ? reinterpret_cast<CPhysicalBlock *>(pBodyB->GetUserData().pointer) : nullptr;
+			if(pBlockA && pBlockB && pBlockA != pBlockB)
+			{
+				uintptr_t A = reinterpret_cast<uintptr_t>(pBlockA);
+				uintptr_t B = reinterpret_cast<uintptr_t>(pBlockB);
+				if(A > B)
+					std::swap(A, B);
+				if(m_NoCollideBlockPairs.find(SNoCollideBlockPair{A, B}) != m_NoCollideBlockPairs.end())
+					return false;
+			}
+
+			const b2Filter &FilterA = pFixtureA->GetFilterData();
+			const b2Filter &FilterB = pFixtureB->GetFilterData();
+			if(FilterA.groupIndex == FilterB.groupIndex && FilterA.groupIndex != 0)
+				return FilterA.groupIndex > 0;
+			return (FilterA.maskBits & FilterB.categoryBits) != 0 && (FilterA.categoryBits & FilterB.maskBits) != 0;
+		}
 	};
 	struct SPersistentBox2DState
 	{
@@ -1497,7 +1527,6 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		std::unordered_map<SStaticRunKey, SStaticBodyCacheEntry, SStaticRunKeyHash> m_MapStaticBodiesByRun;
 		std::unordered_map<SStaticRunKey, SStaticBodyCacheEntry, SStaticRunKeyHash> m_BuilderStaticBodiesByRun;
 		std::unordered_map<CBuilderHinge *, SHingeJointCacheEntry> m_HingeJoints;
-		std::unordered_map<CBuilderWheel *, SWheelJointCacheEntry> m_WheelJoints;
 	};
 
 	std::vector<SBlockBody> vBodies;
@@ -1524,22 +1553,19 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	static constexpr uint16_t Box2DCategoryBlockCharacter = 0x0008;
 	static constexpr uint16_t Box2DCategoryWheel = 0x0010;
 	static SPersistentBox2DState s_Box2D;
+	static SBuilderContactFilter s_BuilderContactFilter;
 
 	if(vBodies.empty())
 	{
 		if(s_Box2D.m_pWorld)
 		{
 			for(auto &Entry : s_Box2D.m_HingeJoints)
-				s_Box2D.m_pWorld->DestroyJoint(Entry.second.m_pJoint);
-			s_Box2D.m_HingeJoints.clear();
-			for(auto &Entry : s_Box2D.m_WheelJoints)
 			{
-				if(Entry.second.m_pJoint)
-					s_Box2D.m_pWorld->DestroyJoint(Entry.second.m_pJoint);
-				if(Entry.second.m_pBody)
-					s_Box2D.m_pWorld->DestroyBody(Entry.second.m_pBody);
+				s_Box2D.m_pWorld->DestroyJoint(Entry.second.m_pJoint);
+				if(Entry.second.m_pProxyBody)
+					s_Box2D.m_pWorld->DestroyBody(Entry.second.m_pProxyBody);
 			}
-			s_Box2D.m_WheelJoints.clear();
+			s_Box2D.m_HingeJoints.clear();
 			for(auto &Entry : s_Box2D.m_BlockBodies)
 				s_Box2D.m_pWorld->DestroyBody(Entry.second);
 			s_Box2D.m_BlockBodies.clear();
@@ -1560,6 +1586,7 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	{
 		s_Box2D = SPersistentBox2DState{};
 		s_Box2D.m_pWorld = std::make_unique<b2World>(b2Vec2(0.0f, 0.0f));
+		s_Box2D.m_pWorld->SetContactFilter(&s_BuilderContactFilter);
 		s_Box2D.m_pWorld->SetAllowSleeping(false);
 		s_Box2D.m_pWorld->SetWarmStarting(true);
 		s_Box2D.m_pWorld->SetContinuousPhysics(true);
@@ -1569,6 +1596,8 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	}
 
 	b2World &World = *s_Box2D.m_pWorld;
+	World.SetContactFilter(&s_BuilderContactFilter);
+	s_BuilderContactFilter.m_NoCollideBlockPairs.clear();
 
 	auto CreateStaticRunBody = [&](int RunStart, int RunEnd, int Gy) {
 		const float RunWidth = (float)(RunEnd - RunStart + 1);
@@ -1772,6 +1801,37 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 			pBody->CreateFixture(&SeatFixtureDef);
 		}
 
+		for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+			pEnt; pEnt = pEnt->TypeNext())
+		{
+			CBuilderWheel *pWheel = dynamic_cast<CBuilderWheel *>(pEnt);
+			if(!pWheel || pWheel->IsMarkedForDestroy() || !pWheel->IsPlaced() || pWheel->GetAttachedPhysicalBlock() != pBlock)
+				continue;
+
+			const vec2 WheelLocal = pWheel->GetLocalAnchor();
+			b2CircleShape WheelShape;
+			WheelShape.m_p.Set(WheelLocal.x * InvPhysScale, WheelLocal.y * InvPhysScale);
+			WheelShape.m_radius = pWheel->GetWheelRadius() * InvPhysScale;
+
+			b2FixtureDef WheelFixtureDef;
+			WheelFixtureDef.shape = &WheelShape;
+			WheelFixtureDef.density = pBlock->GetPhysicsDensity() * 0.45f;
+			WheelFixtureDef.friction = 0.08f;
+			WheelFixtureDef.restitution = 0.0f;
+			WheelFixtureDef.filter.categoryBits = Box2DCategoryBlockSolver;
+			WheelFixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryStatic;
+			pBody->CreateFixture(&WheelFixtureDef);
+
+			b2FixtureDef WheelCharacterFixtureDef;
+			WheelCharacterFixtureDef.shape = &WheelShape;
+			WheelCharacterFixtureDef.density = 0.0f;
+			WheelCharacterFixtureDef.friction = 0.03f;
+			WheelCharacterFixtureDef.restitution = 0.0f;
+			WheelCharacterFixtureDef.filter.categoryBits = Box2DCategoryBlockCharacter;
+			WheelCharacterFixtureDef.filter.maskBits = Box2DCategoryCharacter;
+			pBody->CreateFixture(&WheelCharacterFixtureDef);
+		}
+
 		return pBody;
 	};
 
@@ -1780,60 +1840,48 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 	for(const SBlockBody &BodyData : vBodies)
 		ActiveBlocks.insert(BodyData.m_pBlock);
 
-	std::unordered_set<CBuilderWheel *> ActiveWheels;
-	ActiveWheels.reserve(32);
-	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
-		pEnt; pEnt = pEnt->TypeNext())
-	{
-		CBuilderWheel *pWheel = dynamic_cast<CBuilderWheel *>(pEnt);
-		if(!pWheel || pWheel->IsMarkedForDestroy() || !pWheel->IsPlaced())
-			continue;
-		CPhysicalBlock *pAttachedBlock = pWheel->GetAttachedPhysicalBlock();
-		if(!pAttachedBlock || ActiveBlocks.find(pAttachedBlock) == ActiveBlocks.end())
-			continue;
-		ActiveWheels.insert(pWheel);
-	}
-
 	for(auto It = s_Box2D.m_HingeJoints.begin(); It != s_Box2D.m_HingeJoints.end();)
 	{
 		CBuilderHinge *pHinge = It->first;
 		CPhysicalBlock *pBlockA = pHinge && !pHinge->IsMarkedForDestroy() ? pHinge->GetBlockA() : nullptr;
 		CPhysicalBlock *pBlockB = pHinge && !pHinge->IsMarkedForDestroy() ? pHinge->GetBlockB() : nullptr;
 		const bool StaticAnchor = pHinge && pHinge->HasStaticAnchor();
-		CPhysicalBlock *pJointBlockA = pBlockA ? pBlockA : pBlockB;
-		CPhysicalBlock *pJointBlockB = StaticAnchor ? nullptr : pBlockB;
-		const bool Valid = pHinge && !pHinge->IsMarkedForDestroy() && pHinge->IsReadyForJoint() &&
-			pJointBlockA && ActiveBlocks.find(pJointBlockA) != ActiveBlocks.end() &&
-			(StaticAnchor || (pJointBlockB && ActiveBlocks.find(pJointBlockB) != ActiveBlocks.end())) &&
-			It->second.m_pBlockA == pJointBlockA &&
-			It->second.m_pBlockB == pJointBlockB &&
-			It->second.m_StaticAnchor == StaticAnchor;
+		const bool Controlled = pHinge && pHinge->IsControlled();
+		bool Valid = false;
+		if(Controlled)
+		{
+			CPhysicalBlock *pBaseBlock = pBlockA;
+			CPhysicalBlock *pDrivenBlock = pBlockB;
+			const bool UsesProxy = pBaseBlock != nullptr;
+			Valid = pHinge && !pHinge->IsMarkedForDestroy() && pHinge->IsReadyForJoint() &&
+				pDrivenBlock && ActiveBlocks.find(pDrivenBlock) != ActiveBlocks.end() &&
+				(!pBaseBlock || ActiveBlocks.find(pBaseBlock) != ActiveBlocks.end()) &&
+				It->second.m_pBaseBlock == pBaseBlock &&
+				It->second.m_pDrivenBlock == pDrivenBlock &&
+				It->second.m_Controlled == true &&
+				It->second.m_UsesProxy == UsesProxy;
+		}
+		else
+		{
+			CPhysicalBlock *pJointBlockA = pBlockA ? pBlockA : pBlockB;
+			CPhysicalBlock *pJointBlockB = StaticAnchor ? nullptr : pBlockB;
+			Valid = pHinge && !pHinge->IsMarkedForDestroy() && pHinge->IsReadyForJoint() &&
+				pJointBlockA && ActiveBlocks.find(pJointBlockA) != ActiveBlocks.end() &&
+				(StaticAnchor || (pJointBlockB && ActiveBlocks.find(pJointBlockB) != ActiveBlocks.end())) &&
+				It->second.m_pBlockA == pJointBlockA &&
+				It->second.m_pBlockB == pJointBlockB &&
+				It->second.m_StaticAnchor == StaticAnchor &&
+				It->second.m_Controlled == false;
+		}
 		if(Valid)
 		{
 			++It;
 			continue;
 		}
 		World.DestroyJoint(It->second.m_pJoint);
+		if(It->second.m_pProxyBody)
+			World.DestroyBody(It->second.m_pProxyBody);
 		It = s_Box2D.m_HingeJoints.erase(It);
-	}
-
-	for(auto It = s_Box2D.m_WheelJoints.begin(); It != s_Box2D.m_WheelJoints.end();)
-	{
-		CBuilderWheel *pWheel = It->first;
-		CPhysicalBlock *pAttachedBlock = pWheel && !pWheel->IsMarkedForDestroy() ? pWheel->GetAttachedPhysicalBlock() : nullptr;
-		const bool Valid = pWheel && ActiveWheels.find(pWheel) != ActiveWheels.end() &&
-			pAttachedBlock && ActiveBlocks.find(pAttachedBlock) != ActiveBlocks.end() &&
-			It->second.m_pBlock == pAttachedBlock;
-		if(Valid)
-		{
-			++It;
-			continue;
-		}
-		if(It->second.m_pJoint)
-			World.DestroyJoint(It->second.m_pJoint);
-		if(It->second.m_pBody)
-			World.DestroyBody(It->second.m_pBody);
-		It = s_Box2D.m_WheelJoints.erase(It);
 	}
 
 	for(auto It = s_Box2D.m_BlockBodies.begin(); It != s_Box2D.m_BlockBodies.end();)
@@ -1881,99 +1929,6 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		BodyData.m_pBody->SetAngularVelocity(pBlock->m_AngularVel);
 		BodyData.m_pBody->SetAwake(true);
 		BodyData.m_pBody->GetUserData().pointer = reinterpret_cast<uintptr_t>(pBlock);
-	}
-
-	const float WheelFriction = std::clamp(g_Config.m_SvBuilderWheelFriction, 0, 400) / 100.0f;
-	const float WheelTravel = std::clamp(g_Config.m_SvBuilderWheelSuspensionTravel, 2, 32) * InvPhysScale;
-	const float WheelHz = (float)std::clamp(g_Config.m_SvBuilderWheelSuspensionHz, 1, 20);
-	const float WheelDampingRatio = std::clamp(g_Config.m_SvBuilderWheelSuspensionDamping, 0, 200) / 100.0f;
-	for(CBuilderWheel *pWheel : ActiveWheels)
-	{
-		if(!pWheel || pWheel->IsMarkedForDestroy())
-			continue;
-		CPhysicalBlock *pBlock = pWheel->GetAttachedPhysicalBlock();
-		auto ChassisIt = pBlock ? s_Box2D.m_BlockBodies.find(pBlock) : s_Box2D.m_BlockBodies.end();
-		if(!pBlock || ChassisIt == s_Box2D.m_BlockBodies.end())
-			continue;
-		b2Body *pChassisBody = ChassisIt->second;
-		if(!pChassisBody)
-			continue;
-
-		const vec2 LocalAnchor = pWheel->GetLocalAnchor();
-		const vec2 RestPos = pBlock->LocalAnchorToWorld(LocalAnchor);
-		const vec2 PredictedWheelPos = RestPos + pBlock->m_Vel;
-		BoundsMin.x = minimum(BoundsMin.x, minimum(RestPos.x, PredictedWheelPos.x) - pWheel->GetWheelRadius() - 64.0f);
-		BoundsMin.y = minimum(BoundsMin.y, minimum(RestPos.y, PredictedWheelPos.y) - pWheel->GetWheelRadius() - 64.0f);
-		BoundsMax.x = maximum(BoundsMax.x, maximum(RestPos.x, PredictedWheelPos.x) + pWheel->GetWheelRadius() + 64.0f);
-		BoundsMax.y = maximum(BoundsMax.y, maximum(RestPos.y, PredictedWheelPos.y) + pWheel->GetWheelRadius() + 64.0f);
-
-		auto WheelIt = s_Box2D.m_WheelJoints.find(pWheel);
-		if(WheelIt == s_Box2D.m_WheelJoints.end())
-		{
-			b2BodyDef WheelBodyDef;
-			WheelBodyDef.type = b2_dynamicBody;
-			WheelBodyDef.position.Set(RestPos.x * InvPhysScale, RestPos.y * InvPhysScale);
-			WheelBodyDef.angle = 0.0f;
-			WheelBodyDef.linearVelocity = pChassisBody->GetLinearVelocity();
-			WheelBodyDef.angularVelocity = pBlock->m_Vel.x * InvPhysScale / maximum(pWheel->GetWheelRadius() * InvPhysScale, 0.05f);
-			WheelBodyDef.linearDamping = 0.015f;
-			WheelBodyDef.angularDamping = 0.015f;
-			WheelBodyDef.bullet = true;
-			WheelBodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pWheel);
-			b2Body *pWheelBody = World.CreateBody(&WheelBodyDef);
-
-			b2CircleShape WheelShape;
-			WheelShape.m_radius = pWheel->GetWheelRadius() * InvPhysScale;
-			b2FixtureDef WheelFixtureDef;
-			WheelFixtureDef.shape = &WheelShape;
-			WheelFixtureDef.density = pBlock->GetPhysicsDensity() * 0.45f;
-			WheelFixtureDef.friction = WheelFriction;
-			WheelFixtureDef.restitution = 0.0f;
-			WheelFixtureDef.filter.categoryBits = Box2DCategoryWheel;
-			WheelFixtureDef.filter.maskBits = Box2DCategoryStatic | Box2DCategoryBlockSolver | Box2DCategoryCharacter;
-			pWheelBody->CreateFixture(&WheelFixtureDef);
-
-			vec2 LocalAxis = WheelSuspensionAxisFromLocalAnchor(pBlock->m_vLocalCells, LocalAnchor);
-			vec2 WorldAxis = pBlock->RotateLocal(LocalAxis);
-			if(length_squared(WorldAxis) <= 0.0001f)
-				WorldAxis = vec2(0.0f, 1.0f);
-			WorldAxis = normalize(WorldAxis);
-
-			b2WheelJointDef JointDef;
-			JointDef.Initialize(pChassisBody, pWheelBody, pWheelBody->GetWorldCenter(), b2Vec2(WorldAxis.x, WorldAxis.y));
-			JointDef.collideConnected = false;
-			JointDef.enableLimit = true;
-			JointDef.lowerTranslation = -WheelTravel;
-			JointDef.upperTranslation = WheelTravel;
-			JointDef.enableMotor = false;
-			JointDef.maxMotorTorque = 0.0f;
-			JointDef.motorSpeed = 0.0f;
-			b2LinearStiffness(JointDef.stiffness, JointDef.damping, WheelHz, WheelDampingRatio, pChassisBody, pWheelBody);
-			b2WheelJoint *pJoint = static_cast<b2WheelJoint *>(World.CreateJoint(&JointDef));
-			s_Box2D.m_WheelJoints.emplace(pWheel, SWheelJointCacheEntry{pWheelBody, pJoint, pBlock});
-			WheelIt = s_Box2D.m_WheelJoints.find(pWheel);
-		}
-
-		if(WheelIt == s_Box2D.m_WheelJoints.end() || !WheelIt->second.m_pBody || !WheelIt->second.m_pJoint)
-			continue;
-		b2Body *pWheelBody = WheelIt->second.m_pBody;
-		b2WheelJoint *pJoint = WheelIt->second.m_pJoint;
-		float WheelStiffness = 0.0f;
-		float WheelDamping = 0.0f;
-		b2LinearStiffness(WheelStiffness, WheelDamping, WheelHz, WheelDampingRatio, pChassisBody, pWheelBody);
-		const b2Vec2 WheelBodyPos = pWheelBody->GetPosition();
-		const vec2 WheelPosPx(WheelBodyPos.x * PhysScale, WheelBodyPos.y * PhysScale);
-		if(length_squared(WheelPosPx - RestPos) > 128.0f * 128.0f)
-		{
-			pWheelBody->SetTransform(b2Vec2(RestPos.x * InvPhysScale, RestPos.y * InvPhysScale), pWheelBody->GetAngle());
-			pWheelBody->SetLinearVelocity(pChassisBody->GetLinearVelocity());
-		}
-		pWheelBody->SetAwake(true);
-		pWheelBody->GetUserData().pointer = reinterpret_cast<uintptr_t>(pWheel);
-		pJoint->EnableLimit(true);
-		pJoint->SetLimits(-WheelTravel, WheelTravel);
-		pJoint->SetStiffness(WheelStiffness);
-		pJoint->SetDamping(WheelDamping);
 	}
 
 	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
@@ -2122,6 +2077,64 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		CPhysicalBlock *pBlockA = pHinge->GetBlockA();
 		CPhysicalBlock *pBlockB = pHinge->GetBlockB();
 		const bool StaticAnchor = pHinge->HasStaticAnchor();
+		if(pHinge->IsControlled())
+		{
+			if(!pBlockB)
+				continue;
+			auto DrivenBodyIt = s_Box2D.m_BlockBodies.find(pBlockB);
+			if(DrivenBodyIt == s_Box2D.m_BlockBodies.end())
+				continue;
+			b2Body *pDrivenBody = DrivenBodyIt->second;
+			b2Body *pReferenceBody = s_Box2D.m_pGroundBody;
+			b2Body *pProxyBody = nullptr;
+			if(pBlockA)
+			{
+				auto BaseBodyIt = s_Box2D.m_BlockBodies.find(pBlockA);
+				if(BaseBodyIt == s_Box2D.m_BlockBodies.end())
+					continue;
+				b2Body *pBaseBody = BaseBodyIt->second;
+				b2BodyDef ProxyBodyDef;
+				ProxyBodyDef.type = b2_kinematicBody;
+				ProxyBodyDef.position = pBaseBody->GetPosition();
+				ProxyBodyDef.angle = pBaseBody->GetAngle();
+				ProxyBodyDef.linearVelocity = pBaseBody->GetLinearVelocity();
+				ProxyBodyDef.angularVelocity = pBaseBody->GetAngularVelocity();
+				pProxyBody = World.CreateBody(&ProxyBodyDef);
+				pReferenceBody = pProxyBody;
+			}
+			if(!pDrivenBody || !pReferenceBody || pDrivenBody == pReferenceBody)
+				continue;
+
+			auto JointIt = s_Box2D.m_HingeJoints.find(pHinge);
+			if(JointIt != s_Box2D.m_HingeJoints.end())
+				continue;
+
+			const vec2 Anchor = pHinge->GetAnchorPos();
+			b2RevoluteJointDef JointDef;
+			JointDef.bodyA = pDrivenBody;
+			JointDef.bodyB = pReferenceBody;
+			const vec2 DrivenLocal = pHinge->GetLocalAnchorB();
+			JointDef.localAnchorA.Set(DrivenLocal.x * InvPhysScale, DrivenLocal.y * InvPhysScale);
+			if(pBlockA)
+			{
+				const vec2 BaseLocal = pHinge->GetLocalAnchorA();
+				JointDef.localAnchorB.Set(BaseLocal.x * InvPhysScale, BaseLocal.y * InvPhysScale);
+			}
+			else
+			{
+				JointDef.localAnchorB = pReferenceBody->GetLocalPoint(b2Vec2(Anchor.x * InvPhysScale, Anchor.y * InvPhysScale));
+			}
+			JointDef.referenceAngle = pReferenceBody->GetAngle() - pDrivenBody->GetAngle();
+			JointDef.collideConnected = false;
+			JointDef.enableLimit = false;
+			JointDef.enableMotor = true;
+			JointDef.maxMotorTorque = 650.0f;
+			JointDef.motorSpeed = 0.0f;
+			b2RevoluteJoint *pJoint = static_cast<b2RevoluteJoint *>(World.CreateJoint(&JointDef));
+			s_Box2D.m_HingeJoints.emplace(pHinge, SHingeJointCacheEntry{pJoint, pProxyBody, pBlockB, pBlockA ? pBlockA : nullptr, pBlockA, pBlockB, !pBlockA, true, pBlockA != nullptr});
+			continue;
+		}
+
 		CPhysicalBlock *pJointBlockA = pBlockA ? pBlockA : pBlockB;
 		CPhysicalBlock *pJointBlockB = StaticAnchor ? nullptr : pBlockB;
 		auto BodyAIt = pJointBlockA ? s_Box2D.m_BlockBodies.find(pJointBlockA) : s_Box2D.m_BlockBodies.end();
@@ -2154,8 +2167,41 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		JointDef.collideConnected = false;
 		JointDef.enableLimit = false;
 		JointDef.enableMotor = false;
+		JointDef.maxMotorTorque = 0.0f;
+		JointDef.motorSpeed = 0.0f;
 		b2RevoluteJoint *pJoint = static_cast<b2RevoluteJoint *>(World.CreateJoint(&JointDef));
-		s_Box2D.m_HingeJoints.emplace(pHinge, SHingeJointCacheEntry{pJoint, pJointBlockA, pJointBlockB, StaticAnchor});
+		s_Box2D.m_HingeJoints.emplace(pHinge, SHingeJointCacheEntry{pJoint, nullptr, pJointBlockA, pJointBlockB, nullptr, nullptr, StaticAnchor, false, false});
+	}
+
+	for(auto &Entry : s_Box2D.m_HingeJoints)
+	{
+		CBuilderHinge *pHinge = Entry.first;
+		SHingeJointCacheEntry &Cache = Entry.second;
+		if(!pHinge || pHinge->IsMarkedForDestroy() || !Cache.m_Controlled || !Cache.m_pJoint)
+			continue;
+		if(Cache.m_UsesProxy && Cache.m_pBaseBlock && Cache.m_pProxyBody)
+		{
+			auto BaseBodyIt = s_Box2D.m_BlockBodies.find(Cache.m_pBaseBlock);
+			if(BaseBodyIt != s_Box2D.m_BlockBodies.end())
+			{
+				b2Body *pBaseBody = BaseBodyIt->second;
+				Cache.m_pProxyBody->SetTransform(pBaseBody->GetPosition(), pBaseBody->GetAngle());
+				Cache.m_pProxyBody->SetLinearVelocity(pBaseBody->GetLinearVelocity());
+				Cache.m_pProxyBody->SetAngularVelocity(pBaseBody->GetAngularVelocity());
+			}
+		}
+		const float Target = -pHinge->GetTargetAngle();
+		const float Current = Cache.m_pJoint->GetJointAngle();
+		const float Delta = std::clamp(Target - Current, -0.75f, 0.75f);
+		Cache.m_pJoint->EnableMotor(true);
+		Cache.m_pJoint->SetMaxMotorTorque(650.0f);
+		Cache.m_pJoint->SetMotorSpeed(Delta * 6.0f);
+	}
+	for(const auto &Entry : s_Box2D.m_HingeJoints)
+	{
+		const SHingeJointCacheEntry &Cache = Entry.second;
+		if(Cache.m_Controlled && Cache.m_pBaseBlock && Cache.m_pDrivenBlock)
+			s_BuilderContactFilter.m_NoCollideBlockPairs.insert(MakeNoCollidePair(Cache.m_pBaseBlock, Cache.m_pDrivenBlock));
 	}
 
 	const int SubSteps = std::clamp(g_Config.m_SvBuilderPhysicsSubsteps, 1, 8);
@@ -2315,23 +2361,6 @@ void CPhysicalBlock::ResolvePhysicalBlockCollisions()
 		pBlock->m_BlockedUp = false;
 		if(pBlock->GameLayerClipped(pBlock->m_Pos))
 			pBlock->Reset();
-	}
-
-	for(auto &Entry : s_Box2D.m_WheelJoints)
-	{
-		CBuilderWheel *pWheel = Entry.first;
-		b2Body *pWheelBody = Entry.second.m_pBody;
-		if(!pWheel || pWheel->IsMarkedForDestroy() || !pWheelBody)
-			continue;
-		const b2Vec2 WheelPos = pWheelBody->GetPosition();
-		const float WheelAngle = pWheelBody->GetAngle();
-		const vec2 WheelPosPx(WheelPos.x * PhysScale, WheelPos.y * PhysScale);
-		if(!IsFiniteVec(WheelPosPx) || !std::isfinite(WheelAngle))
-		{
-			pWheel->Reset();
-			continue;
-		}
-		pWheel->SetPhysicsState(WheelPosPx, WheelAngle, Server()->Tick());
 	}
 
 	for(SCharacterBody &CharData : vCharacterBodies)

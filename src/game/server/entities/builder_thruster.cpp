@@ -32,6 +32,7 @@ CBuilderThruster::CBuilderThruster(CGameWorld *pGameWorld, vec2 Pos, int OwnerId
 	m_ThrustDir(NormalizeCardinal(ThrustDir)),
 	m_LocalThrustDir(NormalizeCardinal(ThrustDir)),
 	m_ForceScale(1.0f),
+	m_SignalStrength(0),
 	m_LastEffectTick(0),
 	m_NextEffectDelay(2)
 {
@@ -138,13 +139,18 @@ void CBuilderThruster::SetForceScale(float Scale)
 	m_ForceScale = std::clamp(Scale, 0.0f, 2.0f);
 }
 
-void CBuilderThruster::ApplyDriveThrust()
+void CBuilderThruster::SetSignalStrength(int Strength)
+{
+	m_SignalStrength = std::clamp(Strength, 0, 100);
+}
+
+void CBuilderThruster::ApplyDriveThrust(float SignalScale)
 {
 	CPhysicalBlock *pBlock = GetAttachedPhysicalBlock();
-	if(!pBlock || m_ForceScale <= 0.0f)
+	if(!pBlock || m_ForceScale <= 0.0f || SignalScale <= 0.0f)
 		return;
 	const vec2 ForceDir = -GetThrustDir();
-	pBlock->ApplyThrusterForce(m_LocalPos, ForceDir, m_ForceScale);
+	pBlock->ApplyThrusterForce(m_LocalPos, ForceDir, m_ForceScale * std::clamp(SignalScale, 0.0f, 1.0f));
 	SpawnThrustEffect();
 }
 
@@ -195,7 +201,11 @@ void CBuilderThruster::Tick()
 		return;
 	}
 	if(m_pAttachedBlock)
+	{
 		m_Pos = GetAttachPos();
+		if(m_SignalStrength > 0)
+			ApplyDriveThrust(m_SignalStrength / 100.0f);
+	}
 	else
 	{
 		CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
@@ -230,11 +240,12 @@ void CBuilderThruster::DrawThruster(int SnappingClient, bool Preview)
 	const vec2 LongB = GetWorldPoint(vec2(12.0f, 13.0f));
 	const vec2 ShortA = GetWorldPoint(vec2(-12.0f, -7.0f));
 	const vec2 ShortB = GetWorldPoint(vec2(-12.0f, 7.0f));
+	const int LaserType = PreviewAwareLaserType(Preview, LASERTYPE_RIFLE);
 
-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], LongA, LongB, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[1], LongA, ShortA, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[2], LongB, ShortB, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[3], ShortA, ShortB, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], LongA, LongB, Server()->Tick(), -1, LaserType, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[1], LongA, ShortA, Server()->Tick(), -1, LaserType, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[2], LongB, ShortB, Server()->Tick(), -1, LaserType, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[3], ShortA, ShortB, Server()->Tick(), -1, LaserType, 0, Color);
 
 	const vec2 Corners[] = {LongA, LongB, ShortB, ShortA};
 	for(int i = 0; i < 4; i++)
@@ -245,10 +256,10 @@ void CBuilderThruster::DrawThruster(int SnappingClient, bool Preview)
 		else
 			CornerDir = vec2(1.0f, 0.0f);
 		GameServer()->SnapLaserObject(Ctx, m_LaserIds[4 + i], Corners[i], Corners[i] + CornerDir,
-			Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+			Server()->Tick(), -1, LaserType, 0, Color);
 	}
 	if(SeatConnected)
-		GameServer()->SnapLaserObject(Ctx, m_LaserIds[8], GetAttachPos() + vec2(0.0f, -13.0f), GetAttachPos() + vec2(1.0f, -13.0f), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0xFFCC66);
+		GameServer()->SnapLaserObject(Ctx, m_LaserIds[8], GetAttachPos() + vec2(0.0f, -13.0f), GetAttachPos() + vec2(1.0f, -13.0f), Server()->Tick(), -1, LaserType, 0, 0xFFCC66);
 }
 
 void CBuilderThruster::Snap(int SnappingClient)

@@ -2754,6 +2754,8 @@ if(SERVER)
     entities/builder_rope.h
     entities/builder_seat.cpp
     entities/builder_seat.h
+    entities/builder_signal.cpp
+    entities/builder_signal.h
     entities/builder_thruster.cpp
     entities/builder_thruster.h
     entities/builder_wire.cpp
@@ -2764,6 +2766,10 @@ if(SERVER)
     entities/builder_winch.h
     entities/physical_tool_selector.cpp
     entities/physical_tool_selector.h
+    entities/signal_tool_selector.cpp
+    entities/signal_tool_selector.h
+    entities/tool_category_selector.cpp
+    entities/tool_category_selector.h
     entities/builderpreview.cpp
     entities/builderpreview.h
     entities/character.cpp

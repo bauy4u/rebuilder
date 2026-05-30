@@ -212,6 +212,8 @@ public:
 	// keep last input to always apply when none is sent
 	CNetObj_PlayerInput m_aLastPlayerInput[MAX_CLIENTS];
 	bool m_aPlayerHasInput[MAX_CLIENTS];
+	CNetObj_PlayerInput m_aLastPlayerDirectInput[MAX_CLIENTS];
+	bool m_aPlayerHasDirectInput[MAX_CLIENTS];
 	CSaveTeam *m_apSavedTeams[MAX_CLIENTS];
 	CSaveHotReloadTee *m_apSavedTees[MAX_CLIENTS];
 	int m_aTeamMapping[MAX_CLIENTS];
@@ -219,6 +221,8 @@ public:
 	// returns last input if available otherwise nulled PlayerInput object
 	// ClientId has to be valid
 	CNetObj_PlayerInput GetLastPlayerInput(int ClientId) const;
+	CNetObj_PlayerInput GetLastPlayerDirectInput(int ClientId) const;
+	bool HasLastPlayerDirectInput(int ClientId) const;
 
 	IGameController *m_pController;
 	CGameWorld m_World;

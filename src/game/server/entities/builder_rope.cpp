@@ -1,8 +1,10 @@
 #include "builder_rope.h"
 
 #include "builder_block.h"
+#include "builder_hinge.h"
 #include "builder_winch.h"
 #include "builder_seat.h"
+#include "builder_signal.h"
 #include "builder_thruster.h"
 #include "physical_block.h"
 
@@ -134,6 +136,20 @@ bool CBuilderRope::GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOu
 		*pOutPos = Anchor.m_pThruster->GetAttachPos();
 		return true;
 	}
+	if(Anchor.m_Type == ERopeAnchorType::SIGNAL)
+	{
+		if(!Anchor.m_pSignal || Anchor.m_pSignal->IsMarkedForDestroy())
+			return false;
+		*pOutPos = Anchor.m_pSignal->GetAttachPos();
+		return true;
+	}
+	if(Anchor.m_Type == ERopeAnchorType::HINGE)
+	{
+		if(!Anchor.m_pHinge || Anchor.m_pHinge->IsMarkedForDestroy())
+			return false;
+		*pOutPos = Anchor.m_pHinge->GetAnchorPos();
+		return true;
+	}
 	if(Anchor.m_Type == ERopeAnchorType::PHYSICAL_BLOCK)
 	{
 		if(!Anchor.m_pBlock || Anchor.m_pBlock->IsMarkedForDestroy())
@@ -172,6 +188,14 @@ bool CBuilderRope::IsVisibleTo(int SnappingClient)
 	if(m_AnchorA.m_Type == ERopeAnchorType::THRUSTER && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
 		return false;
 	if(m_AnchorB.m_Type == ERopeAnchorType::THRUSTER && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorA.m_Type == ERopeAnchorType::SIGNAL && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorB.m_Type == ERopeAnchorType::SIGNAL && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorA.m_Type == ERopeAnchorType::HINGE && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorB.m_Type == ERopeAnchorType::HINGE && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
 		return false;
 	return true;
 }

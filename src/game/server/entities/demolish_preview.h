@@ -11,6 +11,7 @@ private:
     class CBuilderSeat* m_pTargetSeat;
     class CBuilderThruster* m_pTargetThruster;
     class CBuilderWheel* m_pTargetWheel;
+    class CBuilderSignal* m_pTargetSignal;
     class CBuilderRope* m_pTargetRope;
     class CBuilderWire* m_pTargetWire;
     vec2 m_MousePos;
@@ -34,6 +35,7 @@ public:
     CBuilderSeat* FindSeatAtPosition(vec2 Pos);
     CBuilderThruster* FindThrusterAtPosition(vec2 Pos);
     CBuilderWheel* FindWheelAtPosition(vec2 Pos);
+    CBuilderSignal* FindSignalAtPosition(vec2 Pos);
     CBuilderRope* FindRopeAtPosition(vec2 Pos, vec2 *pOutHit = nullptr);
     CBuilderWire* FindWireAtPosition(vec2 Pos, vec2 *pOutHit = nullptr);
     vec2 SnapToGrid(vec2 Position) const;  

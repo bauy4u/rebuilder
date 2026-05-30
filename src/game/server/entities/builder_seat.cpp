@@ -162,11 +162,12 @@ void CBuilderSeat::DrawSeat(int SnappingClient, bool Preview)
 	const vec2 SeatJoint = Pos + Rot(vec2(-10.0f, 9.0f));
 	const vec2 SeatFront = Pos + Rot(vec2(13.0f, 9.0f));
 	const vec2 BackTop = Pos + Rot(vec2(-18.0f, -14.0f));
+	const int LaserType = PreviewAwareLaserType(Preview, LASERTYPE_RIFLE);
 
 	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], SeatJoint, SeatFront,
-		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		Server()->Tick(), -1, LaserType, 0, Color);
 	GameServer()->SnapLaserObject(Ctx, m_LaserIds[1], SeatJoint, BackTop,
-		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		Server()->Tick(), -1, LaserType, 0, Color);
 }
 
 void CBuilderSeat::Snap(int SnappingClient)

@@ -14,6 +14,7 @@ class CBuilderThruster : public CPreviewableEntity
 	vec2 m_ThrustDir;
 	vec2 m_LocalThrustDir;
 	float m_ForceScale;
+	int m_SignalStrength;
 	int m_LastEffectTick;
 	int m_NextEffectDelay;
 	std::vector<int> m_LaserIds;
@@ -44,7 +45,11 @@ public:
 	CPhysicalBlock *GetAttachedPhysicalBlock() const;
 	bool IsAttachedToPhysicalBlock() const { return GetAttachedPhysicalBlock() != nullptr; }
 	bool IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit = nullptr) const;
-	void ApplyDriveThrust();
+	void ApplyDriveThrust(float SignalScale = 1.0f);
+	void SetSignalActive(bool Active) { SetSignalStrength(Active ? 100 : 0); }
+	void SetSignalStrength(int Strength);
+	int GetSignalStrength() const { return m_SignalStrength; }
+	bool IsSignalActive() const { return m_SignalStrength > 0; }
 	float GetForceScale() const { return m_ForceScale; }
 	void SetForceScale(float Scale);
 };

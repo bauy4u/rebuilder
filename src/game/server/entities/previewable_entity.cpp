@@ -149,6 +149,17 @@ void CPreviewableEntity::DrawPreviewBorder(int SnappingClient)
 	}
 }
 
+int CPreviewableEntity::PreviewAwareLaserType(bool Preview, int PlacedType) const
+{
+	if(!Preview)
+		return PlacedType;
+	if(PlacedType == LASERTYPE_RIFLE)
+		return LASERTYPE_SHOTGUN;
+	if(PlacedType == LASERTYPE_SHOTGUN)
+		return LASERTYPE_RIFLE;
+	return PlacedType;
+}
+
 void CPreviewableEntity::Snap(int SnappingClient)
 {
 	if(NetworkClipped(SnappingClient))
@@ -215,7 +226,13 @@ bool CPreviewableEntity::IsValidOwner()
 		return false;
 
 	CPlayer *pPlayer = GameServer()->m_apPlayers[m_OwnerId];
-	return pPlayer && pPlayer->GetCharacter() && pPlayer->GetCharacter()->IsAlive();
+	if(!pPlayer)
+		return false;
+	if(pPlayer->GetCharacter() && pPlayer->GetCharacter()->IsAlive())
+		return true;
+
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+	return pController && pController->IsInSpectatorBuildMode(m_OwnerId);
 }
 
 vec2 CPreviewableEntity::CalculateMouseWorldPosition(CCharacter *pCharacter)  

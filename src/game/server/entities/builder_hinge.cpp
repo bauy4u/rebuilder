@@ -13,18 +13,20 @@
 #include <game/server/gamecontext.h>
 #include <game/server/gamemodes/builder.h>
 
-CBuilderHinge::CBuilderHinge(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, bool Preview) :
+CBuilderHinge::CBuilderHinge(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, bool Preview, bool Controlled) :
 	CPreviewableEntity(pGameWorld, CGameWorld::ENTTYPE_PICKUP, Pos, OwnerId, vec2(30.0f, 30.0f)),
 	m_pBlockA(nullptr),
 	m_pBlockB(nullptr),
 	m_pBaseBlock(nullptr),
 	m_pOverlayBlock(nullptr),
 	m_LocalAnchorA(0.0f, 0.0f),
-	m_LocalAnchorB(0.0f, 0.0f)
+	m_LocalAnchorB(0.0f, 0.0f),
+	m_Controlled(Controlled),
+	m_SignalStrength(0)
 {
 	m_ProximityRadius = 22.0f;
 	SetShowToAllClients(false);
-	SetPreviewColor(0xFFD166);
+	SetPreviewColor(m_Controlled ? 0xBFE9FF : 0xFFD166);
 	if(!Preview)
 		SetState(STATE_PLACED);
 	m_Pos = vec2(floor(Pos.x / 32.0f) * 32.0f + 16.0f, floor(Pos.y / 32.0f) * 32.0f + 16.0f);
@@ -121,6 +123,32 @@ bool CBuilderHinge::TryAttachToPhysicalBlock(CPhysicalBlock *pBlock, const std::
 	return false;
 }
 
+void CBuilderHinge::SetSignalStrength(int Strength)
+{
+	m_SignalStrength = std::clamp(Strength, 0, 100);
+}
+
+float CBuilderHinge::GetTargetAngle() const
+{
+	return (float)m_SignalStrength / 100.0f * 6.28318530718f;
+}
+
+bool CBuilderHinge::IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit) const
+{
+	const vec2 Pos = GetAnchorPos();
+	const vec2 Delta = To - From;
+	const float LenSq = length_squared(Delta);
+	float t = 0.0f;
+	if(LenSq > 0.0001f)
+		t = std::clamp(dot(Pos - From, Delta) / LenSq, 0.0f, 1.0f);
+	const vec2 Closest = From + Delta * t;
+	if(distance(Pos, Closest) > 24.0f)
+		return false;
+	if(pOutHit)
+		*pOutHit = Pos;
+	return true;
+}
+
 bool CBuilderHinge::DetachFromPhysicalBlock(CPhysicalBlock *pBlock, CBuilderBlock *pRestoredBlock)
 {
 	if(!pBlock)
@@ -189,13 +217,20 @@ void CBuilderHinge::Tick()
 
 void CBuilderHinge::DrawHinge(int SnappingClient, bool Preview)
 {
-	EnsureLaserIds(1);
+	EnsureLaserIds(m_Controlled ? 3 : 1);
 
 	const int Ver = GameServer()->GetClientVersion(SnappingClient);
 	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
-	const int Color = Preview ? 0xFFFFFF : (IsReadyForJoint() ? 0x66D9EF : 0xFFD166);
+	const int Color = Preview ? 0xFFFFFF : (IsReadyForJoint() ? (m_Controlled ? 0xBFE9FF : 0x66D9EF) : (m_Controlled ? 0x88CFFF : 0xFFD166));
 	const vec2 Pos = GetAnchorPos();
-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], Pos, Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], Pos, Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, PreviewAwareLaserType(Preview, LASERTYPE_SHOTGUN), 0, Color);
+	if(m_Controlled)
+	{
+		const float Angle = Preview ? Server()->Tick() * 0.05f : GetTargetAngle();
+		const vec2 Arm(cosf(Angle), sinf(Angle));
+		GameServer()->SnapLaserObject(Ctx, m_LaserIds[1], Pos, Pos + Arm * 18.0f, Server()->Tick(), -1, PreviewAwareLaserType(Preview, LASERTYPE_RIFLE), 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_LaserIds[2], Pos + vec2(-8.0f, 11.0f), Pos + vec2(8.0f, 11.0f), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
 }
 
 void CBuilderHinge::Snap(int SnappingClient)

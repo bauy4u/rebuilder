@@ -2,6 +2,7 @@
 #include "character.h" 
 #include "builder_block.h"  
 #include "builder_seat.h"
+#include "builder_signal.h"
 #include "builder_thruster.h"
 #include "builder_rope.h"
 #include "builder_wheel.h"
@@ -19,6 +20,7 @@ CDemolishPreview::CDemolishPreview(CGameWorld *pGameWorld, vec2 Pos, int OwnerId
     m_pTargetSeat(nullptr),
     m_pTargetThruster(nullptr),
     m_pTargetWheel(nullptr),
+    m_pTargetSignal(nullptr),
     m_pTargetRope(nullptr),
     m_pTargetWire(nullptr),
     m_MousePos(Pos),
@@ -52,6 +54,7 @@ bool CDemolishPreview::CanPlaceAt(vec2 Pos)
     m_pTargetSeat = nullptr;
     m_pTargetThruster = nullptr;
     m_pTargetWheel = nullptr;
+    m_pTargetSignal = nullptr;
     m_pTargetRope = nullptr;
     m_pTargetWire = nullptr;
     m_TargetPreviewPos = GridPos;
@@ -71,9 +74,11 @@ bool CDemolishPreview::CanPlaceAt(vec2 Pos)
         m_pTargetThruster = FindThrusterAtPosition(GridPos);
     if(!m_pTargetBlock && !m_pTargetWinch && !m_pTargetSeat && !m_pTargetThruster)
         m_pTargetWheel = FindWheelAtPosition(GridPos);
+    if(!m_pTargetBlock && !m_pTargetWinch && !m_pTargetSeat && !m_pTargetThruster && !m_pTargetWheel)
+        m_pTargetSignal = FindSignalAtPosition(GridPos);
 
     // 只有在有方块的位置才能显示拆除预览  
-    return m_pTargetBlock != nullptr || m_pTargetWinch != nullptr || m_pTargetSeat != nullptr || m_pTargetThruster != nullptr || m_pTargetWheel != nullptr || m_pTargetRope != nullptr || m_pTargetWire != nullptr;
+    return m_pTargetBlock != nullptr || m_pTargetWinch != nullptr || m_pTargetSeat != nullptr || m_pTargetThruster != nullptr || m_pTargetWheel != nullptr || m_pTargetSignal != nullptr || m_pTargetRope != nullptr || m_pTargetWire != nullptr;
 }  
   
 void CDemolishPreview::OnPreviewUpdate(vec2 MousePos)  
@@ -217,11 +222,27 @@ void CDemolishPreview::OnPlaced()
         GameServer()->SendChatTarget(m_OwnerId, "已拆除车轮");
         m_MarkedForDestroy = true;
     }
+    else if(m_pTargetSignal && m_pTargetSignal->IsPlaced() && !m_pTargetSignal->IsMarkedForDestroy())
+    {
+        vec2 SignalPos = m_pTargetSignal->GetAttachPos();
+        m_pTargetSignal->Reset();
+        m_pTargetSignal = nullptr;
+
+        CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+        if(pController)
+            pController->OnBuilderBlockDemolished(m_OwnerId, SignalPos);
+        GameServer()->CreateHammerHit(SignalPos);
+        GameServer()->SendChatTarget(m_OwnerId, "已拆除信号元件");
+        m_MarkedForDestroy = true;
+    }
     else if(m_pTargetRope && !m_pTargetRope->IsMarkedForDestroy())
     {
         const vec2 HitPos = m_TargetPreviewPos;
         m_pTargetRope->Reset();
         m_pTargetRope = nullptr;
+        CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+        if(pController)
+            pController->OnBuilderBlockDemolished(m_OwnerId, HitPos);
         GameServer()->CreateHammerHit(HitPos);
         GameServer()->SendChatTarget(m_OwnerId, "已拆除绳索");
         m_MarkedForDestroy = true;
@@ -231,6 +252,9 @@ void CDemolishPreview::OnPlaced()
         const vec2 HitPos = m_TargetPreviewPos;
         m_pTargetWire->Reset();
         m_pTargetWire = nullptr;
+        CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+        if(pController)
+            pController->OnBuilderBlockDemolished(m_OwnerId, HitPos);
         GameServer()->CreateHammerHit(HitPos);
         GameServer()->SendChatTarget(m_OwnerId, "已拆除电线");
         m_MarkedForDestroy = true;
@@ -323,6 +347,24 @@ CBuilderWheel* CDemolishPreview::FindWheelAtPosition(vec2 Pos)
         if(pController && !pController->IsBlockVisibleTo(pWheel->GetOwnerId(), m_OwnerId))
             continue;
         return pWheel;
+    }
+    return nullptr;
+}
+
+CBuilderSignal* CDemolishPreview::FindSignalAtPosition(vec2 Pos)
+{
+    CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
+    for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
+        pEnt; pEnt = pEnt->TypeNext())
+    {
+        CBuilderSignal *pSignal = dynamic_cast<CBuilderSignal *>(pEnt);
+        if(!pSignal || !pSignal->IsPlaced() || pSignal->IsMarkedForDestroy())
+            continue;
+        if(distance(pSignal->GetAttachPos(), Pos) > 24.0f)
+            continue;
+        if(pController && !pController->IsBlockVisibleTo(pSignal->GetOwnerId(), m_OwnerId))
+            continue;
+        return pSignal;
     }
     return nullptr;
 }

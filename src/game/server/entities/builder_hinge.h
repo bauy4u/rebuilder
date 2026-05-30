@@ -17,6 +17,8 @@ class CBuilderHinge : public CPreviewableEntity
 	CBuilderBlock *m_pOverlayBlock;
 	vec2 m_LocalAnchorA;
 	vec2 m_LocalAnchorB;
+	bool m_Controlled;
+	int m_SignalStrength;
 	std::vector<int> m_LaserIds;
 
 	void EnsureLaserIds(int Count);
@@ -24,7 +26,7 @@ class CBuilderHinge : public CPreviewableEntity
 	bool GroupTouchesHinge(const std::set<CBuilderBlock *> &Group) const;
 
 public:
-	CBuilderHinge(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, bool Preview = true);
+	CBuilderHinge(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, bool Preview = true, bool Controlled = false);
 	~CBuilderHinge() override;
 
 	void Tick() override;
@@ -49,6 +51,11 @@ public:
 	bool HasStaticAnchor() const { return (GetBlockA() != nullptr) != (GetBlockB() != nullptr); }
 	bool IsReadyForJoint() const { return GetBlockA() || GetBlockB(); }
 	bool IsAttachedToPhysicalBlock(CPhysicalBlock *pBlock) const { return pBlock && (GetBlockA() == pBlock || GetBlockB() == pBlock); }
+	bool IsControlled() const { return m_Controlled; }
+	void SetSignalStrength(int Strength);
+	int GetSignalStrength() const { return m_SignalStrength; }
+	float GetTargetAngle() const;
+	bool IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit = nullptr) const;
 };
 
 #endif // GAME_SERVER_ENTITIES_BUILDER_HINGE_H

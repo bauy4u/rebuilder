@@ -21,6 +21,7 @@ class CBuilderThruster;
 class CBuilderWheel;
 class CBuilderHinge;
 class CBuilderWire;
+class CBuilderSignal;
 class CPhysicalBlock;
 
 
@@ -36,6 +37,15 @@ enum ESelectionStage
 	SELECTSTAGE_WINCH_LENGTH = 5,
 	SELECTSTAGE_PHYSICAL_TOOL = 6,
 	SELECTSTAGE_THRUSTER_DIRECTION = 7,
+	SELECTSTAGE_TOOL_CATEGORY = 8,
+	SELECTSTAGE_SIGNAL_TOOL = 9,
+};
+
+enum EGrenadeToolCategory
+{
+	GRENADETOOL_PHYSICAL = 0,
+	GRENADETOOL_SIGNAL = 1,
+	NUM_GRENADETOOL_CATEGORIES,
 };
 
 enum EPhysicalTool
@@ -45,7 +55,28 @@ enum EPhysicalTool
 	PHYSICALTOOL_THRUSTER = 2,
 	PHYSICALTOOL_WHEEL = 3,
 	PHYSICALTOOL_HINGE = 4,
-	NUM_PHYSICALTOOLS,
+	// Temporarily hidden from the player menu while rotor behavior is being tuned.
+	PHYSICALTOOL_ROTOR = 5,
+	NUM_PHYSICALTOOLS_WITH_HIDDEN,
+	NUM_PHYSICALTOOLS = PHYSICALTOOL_ROTOR,
+};
+
+enum ESignalTool
+{
+	SIGNALTOOL_PRESSURE = 0,
+	SIGNALTOOL_SWITCH = 1,
+	SIGNALTOOL_BUTTON = 2,
+	SIGNALTOOL_SPLITTER = 3,
+	SIGNALTOOL_INVERTER = 4,
+	SIGNALTOOL_REPEATER = 5,
+	SIGNALTOOL_THRESHOLD = 6,
+	SIGNALTOOL_REGULATOR = 7,
+	SIGNALTOOL_DISPLAY = 8,
+	SIGNALTOOL_CAPACITOR = 9,
+	SIGNALTOOL_RESISTOR = 10,
+	SIGNALTOOL_PULSE = 11,
+	SIGNALTOOL_CLOCK = 12,
+	NUM_SIGNALTOOLS,
 };
 
 enum ERopeToolMode
@@ -69,7 +100,10 @@ protected:
     // 跟踪每个玩家的当前武器状态  
     int m_aPlayerLastWeapon[MAX_CLIENTS];  
 	bool m_aPlayerBuildToolsEnabled[MAX_CLIENTS];
-    bool m_aPlayerInBuildMode[MAX_CLIENTS];  
+	bool m_aPlayerInBuildMode[MAX_CLIENTS];  
+	bool m_aPlayerInSpectatorBuildMode[MAX_CLIENTS];
+	bool m_aPlayerSpectatorBuildDebug[MAX_CLIENTS];
+	bool m_aPlayerSpectatorBuildPaintMode[MAX_CLIENTS];
     bool m_aPlayerInDemolishMode[MAX_CLIENTS];
 	int m_aPlayerSelectionStage[MAX_CLIENTS];
     int m_aPlayerSelectedBlockType[MAX_CLIENTS];  
@@ -88,13 +122,17 @@ protected:
 	SBuilderRopeAnchor m_aPlayerRopeAnchor[MAX_CLIENTS];
 	int m_aPlayerRopeStyle[MAX_CLIENTS];
 	CBuilderWinch *m_apPlayerOperatingWinch[MAX_CLIENTS];
+	int m_aPlayerGrenadeToolCategory[MAX_CLIENTS];
 	int m_aPlayerPhysicalTool[MAX_CLIENTS];
+	int m_aPlayerSignalTool[MAX_CLIENTS];
 	CBuilderSeat *m_apPlayerDrivingSeat[MAX_CLIENTS];
 	CBuilderThruster *m_apPlayerOperatingThruster[MAX_CLIENTS];
 	int m_aPlayerDrivingSeatMode[MAX_CLIENTS];
 	int m_aPlayerDrivingSeatSelectedIndex[MAX_CLIENTS];
 	int m_aPlayerDrivingSeatMarkerId[MAX_CLIENTS];
 	int m_aPlayerPrevHookInput[MAX_CLIENTS];
+	int m_aPlayerPrevSpecBuildPlaceInput[MAX_CLIENTS];
+	int m_aPlayerLastSpecBuildPaintTick[MAX_CLIENTS];
 	int m_aPlayerPrevJumpInput[MAX_CLIENTS];
 	vec2 m_aPlayerThrusterDirection[MAX_CLIENTS];
 	vec2 m_aPlayerPendingThrusterDirection[MAX_CLIENTS];
@@ -171,11 +209,20 @@ public:
       
     // 预览实体管理方法  
 	void CreateBuilderBlockPreview(int ClientId);
+	void CreateSpectatorBuilderBlockPreview(int ClientId);
 	void CreatePhysicalToolPreview(int ClientId);
+	void CreateSignalToolPreview(int ClientId);
+	void CreateGrenadeToolPreview(int ClientId);
 	void ClearPlayerPreviewEntities(int ClientId);
 	void OnPreviewEntityDestroyed(int ClientId, class CPreviewableEntity *pEntity);
 	virtual bool AreBuildToolsEnabled(int ClientId) const;
 	virtual bool AllowBlockSelection(int ClientId) const { return true; }
+	bool IsInSpectatorBuildMode(int ClientId) const;
+	void ToggleSpectatorBuildMode(int ClientId);
+	bool ToggleSpectatorBuildDebug(int ClientId);
+	bool ToggleSpectatorBuildPaintMode(int ClientId);
+	bool PlaceSpectatorBuildBlock(int ClientId, bool Notify);
+	void TickSpectatorBuildMode(int ClientId);
 	bool OnWeaponFire(class CCharacter *pChr, int Weapon, vec2 Direction, vec2 ProjStartPos) override;
 
 	virtual bool OnBuilderBlockPlaced(int ClientId, vec2 Pos, class CBuilderBlock* pBlock);
@@ -184,6 +231,7 @@ public:
 	virtual bool OnBuilderThrusterPlaced(int ClientId, vec2 Pos, CBuilderThruster *pThruster);
 	virtual bool OnBuilderWheelPlaced(int ClientId, vec2 Pos, CBuilderWheel *pWheel);
 	virtual bool OnBuilderHingePlaced(int ClientId, vec2 Pos, CBuilderHinge *pHinge);
+	virtual bool OnBuilderSignalPlaced(int ClientId, vec2 Pos, CBuilderSignal *pSignal);
 	void OnBuilderSeatDestroyed(CBuilderSeat *pSeat);
 	void OnBuilderWinchDestroyed(CBuilderWinch *pWinch);
 	void OnBuilderThrusterDestroyed(CBuilderThruster *pThruster);
@@ -226,11 +274,20 @@ public:
 	int GetHoveredRopeStyle(int ClientId);
 	int GetRopeLaserType(int ClientId) const;
 	const char *GetRopeStyleName(int Style) const;
+	void EnterToolCategorySelectionMode(int ClientId);
+	void CreateToolCategorySelectionPreview(int ClientId);
+	void OnToolCategorySelected(int ClientId, int Category);
+	int GetHoveredToolCategory(int ClientId);
 	void EnterPhysicalToolSelectionMode(int ClientId);
 	void CreatePhysicalToolSelectionPreview(int ClientId);
 	void OnPhysicalToolSelected(int ClientId, int Tool);
 	int GetHoveredPhysicalTool(int ClientId);
 	const char *GetPhysicalToolName(int ClientId) const;
+	void EnterSignalToolSelectionMode(int ClientId);
+	void CreateSignalToolSelectionPreview(int ClientId);
+	void OnSignalToolSelected(int ClientId, int Tool);
+	int GetHoveredSignalTool(int ClientId);
+	const char *GetSignalToolName(int Tool) const;
 
     void SendImmediateBroadcast(int ClientId);
 
@@ -300,13 +357,20 @@ public:
 	bool IsThrusterConnectedToSeat(CBuilderThruster *pThruster) const { return m_ThrusterSeatConnection.find(pThruster) != m_ThrusterSeatConnection.end(); }
 	CBuilderSeat *GetDrivingSeatForWinch(CBuilderWinch *pWinch) const;
 	CBuilderSeat *GetDrivingSeatForThruster(CBuilderThruster *pThruster) const;
+	void UpdateSignalNetwork();
+	bool IsWeightPlateBlock(CBuilderBlock *pBlock) const;
+	int CalculateWeightPlateSignal(CBuilderBlock *pStart);
+	bool AreWinchesSuiteGrouped(CBuilderWinch *pA, CBuilderWinch *pB);
+	bool AreThrustersSuiteGrouped(CBuilderThruster *pA, CBuilderThruster *pB);
+	void BuildSeatWinchGroups(CBuilderSeat *pSeat, int ClientId, std::vector<std::vector<CBuilderWinch *>> &OutGroups);
+	void BuildSeatThrusterGroups(CBuilderSeat *pSeat, int ClientId, std::vector<std::vector<CBuilderThruster *>> &OutGroups);
 	bool ShouldShowBuilderWire(int SnappingClient, int OwnerId);
 	void EnterDrivingSeat(int ClientId, CBuilderSeat *pSeat);
 	void LeaveDrivingSeat(int ClientId, bool MovePlayerOut = true);
 	void TickDrivingSeat(int ClientId, class CCharacter *pChr);
 	bool IsDrivingSeatActive(int ClientId) const { return ClientId >= 0 && ClientId < MAX_CLIENTS && m_apPlayerDrivingSeat[ClientId] != nullptr; }
 	bool HandleDrivingSeatFire(int ClientId);
-	bool GetDrivingSeatSelectedSuitePos(int ClientId, vec2 *pOutPos) const;
+	bool GetDrivingSeatSelectedSuitePos(int ClientId, vec2 *pOutPos);
 	void SnapDrivingSeatSelectedSuiteMarker(int SnappingClient);
     // 新增：门实体管理方法
     void CreateDoorForBlock(CBuilderBlock* pBlock);
