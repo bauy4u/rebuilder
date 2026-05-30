@@ -33,6 +33,7 @@
 #include "gamemodes/DDRace.h"
 #include "gamemodes/builder.h"
 #include "gamemodes/breaking.h"
+
 #include "gamemodes/mod.h"
 #include "player.h"
 #include "score.h"
@@ -86,6 +87,8 @@ void CGameContext::Construct(int Resetting)
 
 	mem_zero(&m_aLastPlayerInput, sizeof(m_aLastPlayerInput));
 	mem_zero(&m_aPlayerHasInput, sizeof(m_aPlayerHasInput));
+	mem_zero(&m_aLastPlayerDirectInput, sizeof(m_aLastPlayerDirectInput));
+	mem_zero(&m_aPlayerHasDirectInput, sizeof(m_aPlayerHasDirectInput));
 
 	m_pController = nullptr;
 
@@ -214,6 +217,18 @@ CNetObj_PlayerInput CGameContext::GetLastPlayerInput(int ClientId) const
 {
 	dbg_assert(0 <= ClientId && ClientId < MAX_CLIENTS, "invalid ClientId");
 	return m_aLastPlayerInput[ClientId];
+}
+
+CNetObj_PlayerInput CGameContext::GetLastPlayerDirectInput(int ClientId) const
+{
+	dbg_assert(0 <= ClientId && ClientId < MAX_CLIENTS, "invalid ClientId");
+	return m_aLastPlayerDirectInput[ClientId];
+}
+
+bool CGameContext::HasLastPlayerDirectInput(int ClientId) const
+{
+	dbg_assert(0 <= ClientId && ClientId < MAX_CLIENTS, "invalid ClientId");
+	return m_aPlayerHasDirectInput[ClientId];
 }
 
 class CCharacter *CGameContext::GetPlayerChar(int ClientId)
@@ -1386,9 +1401,23 @@ void CGameContext::OnClientPrepareInput(int ClientId, void *pInput)
 void CGameContext::OnClientDirectInput(int ClientId, const void *pInput)
 {
 	const CNetObj_PlayerInput *pPlayerInput = static_cast<const CNetObj_PlayerInput *>(pInput);
+	if(!pPlayerInput)
+		return;
 
-	if(!m_World.m_Paused)
-		m_apPlayers[ClientId]->OnDirectInput(pPlayerInput);
+	CPlayer *pPlayer = m_apPlayers[ClientId];
+	if(pPlayer)
+	{
+		mem_copy(&m_aLastPlayerDirectInput[ClientId], pPlayerInput, sizeof(m_aLastPlayerDirectInput[ClientId]));
+		m_aPlayerHasDirectInput[ClientId] = true;
+		if(pPlayer->GetTeam() == TEAM_SPECTATORS || pPlayer->IsPaused())
+		{
+			mem_copy(&m_aLastPlayerInput[ClientId], pPlayerInput, sizeof(m_aLastPlayerInput[ClientId]));
+			m_aPlayerHasInput[ClientId] = true;
+		}
+	}
+
+	if(!m_World.m_Paused && pPlayer)
+		pPlayer->OnDirectInput(pPlayerInput);
 
 	int Flags = pPlayerInput->m_PlayerFlags;
 	if((Flags & 256) || (Flags & 512))
@@ -1642,6 +1671,8 @@ void CGameContext::OnClientEnter(int ClientId)
 	CPlayer *pNewPlayer = m_apPlayers[ClientId];
 	mem_zero(&m_aLastPlayerInput[ClientId], sizeof(m_aLastPlayerInput[ClientId]));
 	m_aPlayerHasInput[ClientId] = false;
+	mem_zero(&m_aLastPlayerDirectInput[ClientId], sizeof(m_aLastPlayerDirectInput[ClientId]));
+	m_aPlayerHasDirectInput[ClientId] = false;
 
 	// new info for others
 	protocol7::CNetMsg_Sv_ClientInfo NewClientInfoMsg;
@@ -2135,21 +2166,43 @@ void CGameContext::OnMessage(int MsgId, CUnpacker *pUnpacker, int ClientId)
 			// 添加调试输出  
 			dbg_msg("vote", "Received vote message from client %d", ClientId);  
 			
-			// 检查是否是Builder模式且没有活跃投票  
-			if(!m_VoteCloseTime && (str_comp_nocase(m_pController->m_pGameType, "Builder") == 0 ||   
-								str_comp_nocase(m_pController->m_pGameType, "TestBuilder") == 0))  
+			CNetMsg_Cl_Vote *pVoteMsg = static_cast<CNetMsg_Cl_Vote *>(pRawMsg);
+			const bool IsBuilderMode = str_comp_nocase(m_pController->m_pGameType, "Builder") == 0 ||
+				str_comp_nocase(m_pController->m_pGameType, "TestBuilder") == 0;
+			const bool IsBreakingMode = str_comp_nocase(m_pController->m_pGameType, "Breaking") == 0 ||
+				str_comp_nocase(m_pController->m_pGameType, "TestBreaking") == 0;
+
+			// Builder uses F3/vote-yes for block selection. Breaking reserves F4/vote-no for tool toggle.
+			if(!m_VoteCloseTime && (IsBuilderMode || IsBreakingMode))
 			{  
-				CGameControllerBuilder *pBuilderController = (CGameControllerBuilder*)m_pController;  
-				CNetMsg_Cl_Vote *pVoteMsg = static_cast<CNetMsg_Cl_Vote *>(pRawMsg);  
-				
-				dbg_msg("vote", "Builder mode detected, vote value: %d, build mode: %s",   
-						pVoteMsg->m_Vote, pBuilderController->IsInBuildMode(ClientId) ? "Yes" : "No");  
-				
-				if(pBuilderController->IsInBuildMode(ClientId) && pVoteMsg->m_Vote == 1)  
+				if(IsBreakingMode && pVoteMsg->m_Vote == -1)
 				{  
-					pBuilderController->HandleF3Input(ClientId);  
+					((CGameControllerBreaking*)m_pController)->HandleF4Input(ClientId);
 					return; // 直接返回，不继续处理投票  
 				}  
+
+				if(IsBuilderMode)
+				{
+					CGameControllerBuilder *pBuilderController = (CGameControllerBuilder*)m_pController;
+					if(pVoteMsg->m_Vote == -1)
+					{
+						pBuilderController->HandleF4Input(ClientId);
+						return; // 直接返回，不继续处理投票
+					}
+
+					dbg_msg("vote", "Builder mode detected, vote value: %d, build mode: %s",
+							pVoteMsg->m_Vote, pBuilderController->IsInBuildMode(ClientId) ? "Yes" : "No");
+
+					CCharacter *pChr = GetPlayerChar(ClientId);
+					const bool CanUseBuilderF3 = pBuilderController->IsInBuildMode(ClientId) ||
+						pBuilderController->IsInSelectionMode(ClientId) ||
+						(pChr && (pChr->GetActiveWeapon() == WEAPON_SHOTGUN || pChr->GetActiveWeapon() == WEAPON_GRENADE));
+					if(CanUseBuilderF3 && pVoteMsg->m_Vote == 1)
+					{
+						pBuilderController->HandleF3Input(ClientId);
+						return; // 直接返回，不继续处理投票
+					}
+				}
 			}  
 			
 			OnVoteNetMessage(static_cast<CNetMsg_Cl_Vote *>(pRawMsg), ClientId);  
@@ -4125,8 +4178,8 @@ void CGameContext::OnInit(const void *pPersistentData)
 
 	if(!str_comp(Config()->m_SvGametype, "mod"))
 		m_pController = new CGameControllerMod(this);
-	else if(!str_comp_nocase(Config()->m_SvGametype, "builder"))  
-    	m_pController = new CGameControllerBuilder(this);
+	else if(!str_comp_nocase(Config()->m_SvGametype, "builder"))
+		m_pController = new CGameControllerBuilder(this);
 	else if(!str_comp_nocase(Config()->m_SvGametype, "breaking"))
 		m_pController = new CGameControllerBreaking(this);
 	else

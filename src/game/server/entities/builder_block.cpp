@@ -22,6 +22,8 @@ const BlockTypeConfig CBuilderBlock::s_BlockConfigs[] = {
      []() { return std::make_unique<CNohookBlockBehavior>(); }}, 
 	{3, "SPEEDUP", "加速箭头", TILE_AIR, false, LASERTYPE_RIFLE, 0xFFFF00,
 	 []() { return std::make_unique<CSpeedupBlockBehavior>(); }},
+	{4, "WEIGHT", "测量上方重量的压力板", TILE_STOPA, true, LASERTYPE_RIFLE, 0x66CCFF,
+	 []() { return std::make_unique<CNohookBlockBehavior>(); }},
 };  
   
 const int CBuilderBlock::s_NumBlockTypes = sizeof(s_BlockConfigs) / sizeof(s_BlockConfigs[0]);
@@ -104,28 +106,49 @@ CBuilderBlock::~CBuilderBlock()
   
 void CBuilderBlock::Tick()  
 {  
-    // 调用父类Tick处理基础逻辑  
-    CPreviewableEntity::Tick();  
-      
-    // 只有已放置的方块才执行行为逻辑  
-    if(m_State == STATE_PLACED && m_pBehavior)  
-    {  
-        m_pBehavior->OnTick(this, GameWorld());  
-    }  
+    if(m_State == STATE_PREVIEW)
+    {
+        CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
+        if(pController && pController->ShouldSuppressPreviewPlacement(m_OwnerId))
+            return;
+        CPreviewableEntity::Tick();
+    }
 } 
   
 void CBuilderBlock::Snap(int SnappingClient)
 {
-    if(NetworkClipped(SnappingClient))
+    CGameControllerBuilder* pCtrl = (CGameControllerBuilder*)GameServer()->m_pController;
+    if(pCtrl && pCtrl->IsBlockHiddenByHingeOverlay(this))
         return;
-
-        // 队伍隔离：不同队伍不可见
-        CGameControllerBuilder* pCtrl = (CGameControllerBuilder*)GameServer()->m_pController;
-        if(pCtrl && !pCtrl->IsBlockVisibleToSnap(SnappingClient, m_Pos, m_OwnerId))
-        	return;
+    const bool SkipEntityClip = pCtrl && pCtrl->ShouldSkipEntityClipForBlockSnap(this, SnappingClient);
 
     if(m_State == STATE_PLACED)
     {
+        if(!SkipEntityClip && NetworkClipped(SnappingClient))
+            return;
+
+        // 队伍隔离只作用于已放置方块；预览必须始终能让 owner 看见。
+        if(pCtrl && !pCtrl->IsBlockVisibleToSnap(SnappingClient, m_Pos, m_OwnerId))
+        	return;
+
+        std::vector<std::pair<vec2, vec2>> SnapEdges;
+        bool DrawIndividual = false;
+        if(pCtrl && pCtrl->GetBlockRenderForSnap(this, SnappingClient, SnapEdges, DrawIndividual))
+        {
+            if(DrawIndividual)
+            {
+                if(m_BlockType == 3)
+                    DrawSpeedupArrows(SnappingClient);
+                else
+                    DrawPlacedBlockLasers(SnappingClient);
+            }
+            else if(!SnapEdges.empty())
+            {
+                DrawCustomOutline(SnappingClient, SnapEdges);
+            }
+            return;
+        }
+
         switch(m_RenderState)
         {
         case RENDER_INDIVIDUAL:
@@ -136,7 +159,6 @@ void CBuilderBlock::Snap(int SnappingClient)
             break;
         case RENDER_AS_LEADER:
             // 调用新的轮廓绘制函数，而不是 DrawMergedBlocks
-            DrawCustomOutline(SnappingClient);
             break;
         case RENDER_AS_MEMBER:
             // 作为成员，不渲染
@@ -145,6 +167,13 @@ void CBuilderBlock::Snap(int SnappingClient)
     }
     else if(m_State == STATE_PREVIEW)
     {
+        if(SnappingClient != m_OwnerId)
+            return;
+        if(NetworkClipped(SnappingClient))
+            return;
+        if(!CanPlaceAt(m_Pos))
+            return;
+
     	if(m_BlockType == 3)
     		DrawSpeedupArrows(SnappingClient);
     	else
@@ -172,15 +201,18 @@ bool CBuilderBlock::CanPlaceAt(vec2 Pos)
     	if(pController && !pController->CanPlayerPlaceBlock(m_OwnerId))
     		return false;
     }
-    if(GameServer()->Collision()->TestBox(GridPos, TestSize))  
-        return false;  
-      
     // 检查与其他Builder方块的重叠（网格O(1)查找）
     CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
+    const bool IsHingeOverlayPlacement = pController && pController->CanPlaceHingeOverlayBlock(GridPos, m_OwnerId, m_BlockType);
+    if(GameServer()->Collision()->TestBox(GridPos, TestSize) && !IsHingeOverlayPlacement)
+        return false;
+
     if(pController)
     {
         CBuilderBlock* pExisting = pController->GetBlockAtPos(GridPos);
-        if(pExisting && pExisting != this && pExisting->IsPlaced())
+        if(pExisting && pExisting != this && pExisting->IsPlaced() && !pExisting->IsMarkedForDestroy()
+            && !pController->CanOverrideExistingBlock(GridPos, m_OwnerId)
+            && !IsHingeOverlayPlacement)
             return false;
 
         // Controller-level placement restriction (e.g. Breaking: only on freeze tiles)
@@ -206,8 +238,8 @@ void CBuilderBlock::OnPlaced()
     CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;
     if(pController)
     {
-        pController->RegisterBlock(this);
-        pController->OnBuilderBlockPlaced(m_OwnerId, m_Pos);
+        if(pController->OnBuilderBlockPlaced(m_OwnerId, m_Pos, this))
+            pController->RegisterBlock(this);
     }          
 }
   
@@ -246,9 +278,7 @@ void CBuilderBlock::OnPreviewUpdate(vec2 MousePos)
     if(distance(m_Pos, SnappedPos) < 8.0f)  
         return;  
       
-    // 检查是否可以放置在吸附位置  
-    if(CanPlaceAt(SnappedPos))  
-        m_Pos = SnappedPos;  
+    m_Pos = SnappedPos;  
 }  
   
 int CBuilderBlock::ConvertToGridX(float x) const  
@@ -273,6 +303,9 @@ void CBuilderBlock::DrawSpeedupArrows(int SnappingClient)
 		return;
 
 	int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
+	const BlockTypeConfig *pConfig = GetBlockTypeConfig(m_BlockType);
+	const int LaserType = m_State == STATE_PREVIEW ? LASERTYPE_SHOTGUN : (pConfig ? pConfig->laserType : LASERTYPE_RIFLE);
+	const int Color = pConfig ? pConfig->color : 0xFFFF00;
 	vec2 Dir = direction(m_Angle);
 	vec2 Perp = vec2(-Dir.y, Dir.x);
 	vec2 Center = m_Pos;
@@ -286,15 +319,15 @@ void CBuilderBlock::DrawSpeedupArrows(int SnappingClient)
 	GameServer()->SnapLaserObject(
 		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
 		m_LaserIds[0], Vertex, LeftWing,
-		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0xFFFF00);
+		Server()->Tick(), -1, LaserType, 0, Color);
 	GameServer()->SnapLaserObject(
 		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
 		m_LaserIds[1], Vertex, RightWing,
-		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0xFFFF00);
+		Server()->Tick(), -1, LaserType, 0, Color);
 	GameServer()->SnapLaserObject(
 		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
 		m_LaserIds[2], Vertex, Back,
-		Server()->Tick(), -1, LASERTYPE_RIFLE, 0, 0xFFFF00);
+		Server()->Tick(), -1, LaserType, 0, Color);
 }
 
 void CBuilderBlock::DrawPlacedBlockLasers(int SnappingClient)  
@@ -304,9 +337,9 @@ void CBuilderBlock::DrawPlacedBlockLasers(int SnappingClient)
     int laserType = config ? config->laserType : LASERTYPE_DOOR;
     int color = config ? config->color : 0;
 
-    // LaserIds已在SetStateIndividual中预分配
-    if(m_LaserIds.size() < 4)
-        return;  
+    // 按客户端轮廓逻辑可能会让全局 member 临时独立渲染，按需补齐ID
+    while(m_LaserIds.size() < 4)
+        m_LaserIds.push_back(Server()->SnapNewId());
   
     vec2 HalfSize = m_PreviewSize * 0.5f;  
     vec2 Corners[4] = {  
@@ -361,7 +394,7 @@ std::vector<CBuilderBlock*> CBuilderBlock::FindAdjacentBlocks()
     static const int dy[] = {-1, 0, 1, 0};
     for(int i = 0; i < 4; i++)
     {
-        CBuilderBlock* pBlock = pController->GetBlockAtGrid(gx + dx[i], gy + dy[i]);
+        CBuilderBlock* pBlock = pController->GetBlockAtGridForType(gx + dx[i], gy + dy[i], selfBlockType);
         if(pBlock && pBlock->IsPlaced() && pBlock->GetBlockType() == selfBlockType)
             AdjacentBlocks.push_back(pBlock);
     }
@@ -393,7 +426,7 @@ AdjacentResult CBuilderBlock::FindAdjacentBlocksFast()
     static const int dy[] = {-1, 0, 1, 0};
     for(int i = 0; i < 4; i++)
     {
-        CBuilderBlock* pBlock = pController->GetBlockAtGrid(gx + dx[i], gy + dy[i]);
+        CBuilderBlock* pBlock = pController->GetBlockAtGridForType(gx + dx[i], gy + dy[i], selfBlockType);
         if(pBlock && pBlock->IsPlaced() && pBlock->GetBlockType() == selfBlockType)
             Result.Blocks[Result.Count++] = pBlock;
     }
@@ -436,33 +469,17 @@ void CBuilderBlock::SetStateAsMember()
 
 void CBuilderBlock::SetStateAsLeader(const std::vector<std::pair<vec2, vec2>>& Edges)
 {
+    (void)Edges;
     m_RenderState = RENDER_AS_LEADER;
-    // 预分配LaserIds以匹配边数
-    size_t needed = Edges.size();
-    while(m_LaserIds.size() < needed)
-        m_LaserIds.push_back(Server()->SnapNewId());
-    while(m_LaserIds.size() > needed)
-    {
-        Server()->SnapFreeId(m_LaserIds.back());
-        m_LaserIds.pop_back();
-    }
 }
-void CBuilderBlock::DrawCustomOutline(int SnappingClient)    
+void CBuilderBlock::DrawCustomOutline(int SnappingClient, const std::vector<std::pair<vec2, vec2>>& edges)
 {    
-    CGameControllerBuilder* pController = (CGameControllerBuilder*)GameServer()->m_pController;    
-    if(!pController)    
-        return;    
-            
-    const auto& outlines = pController->GetBlockOutlines();    
-    auto it = outlines.find(this);    
-    if(it == outlines.end() || it->second.empty())    
-        return;    
-        
-    const auto& edges = it->second;
+    if(edges.empty())
+        return;
 
-    // LaserIds已在SetStateAsLeader中预分配
-    if(m_LaserIds.size() < edges.size())
-        return;    
+    // 不同队伍可能需要不同轮廓边数，按需扩容
+    while(m_LaserIds.size() < edges.size())
+        m_LaserIds.push_back(Server()->SnapNewId());
     
     int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);    
   

@@ -827,6 +827,13 @@ add_library(md5 EXCLUDE_FROM_ALL OBJECT ${DEP_MD5_SRC})
 list(APPEND TARGETS_DEP json md5)
 set(DEP_JSON $<TARGET_OBJECTS:json>)
 set(DEP_MD5)
+
+set(BOX2D_BUILD_UNIT_TESTS OFF CACHE BOOL "" FORCE)
+set(BOX2D_BUILD_TESTBED OFF CACHE BOOL "" FORCE)
+set(BOX2D_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+add_subdirectory(src/engine/external/box2d EXCLUDE_FROM_ALL)
+list(APPEND TARGETS_DEP box2d)
+
 if(NOT CRYPTO_FOUND)
   set(DEP_MD5 $<TARGET_OBJECTS:md5>)
 endif()
@@ -2735,20 +2742,42 @@ if(SERVER)
   set_src(GAME_SERVER GLOB_RECURSE src/game/server
     ddracechat.cpp
     ddracecommands.cpp
-    entities/character.cpp
-    entities/character.h
-    entities/door.cpp
-    entities/door.h
-    entities/previewable_entity.cpp
-    entities/previewable_entity.h
-    entities/builder_block.h
-    entities/builder_block.cpp
-    entities/builderpreview.cpp
-    entities/builderpreview.h
-    entities/demolish_preview.cpp
-    entities/demolish_preview.h
     entities/block_selector.cpp
     entities/block_selector.h
+    entities/rope_style_selector.cpp
+    entities/rope_style_selector.h
+    entities/builder_block.cpp
+    entities/builder_block.h
+    entities/builder_hinge.cpp
+    entities/builder_hinge.h
+    entities/builder_rope.cpp
+    entities/builder_rope.h
+    entities/builder_seat.cpp
+    entities/builder_seat.h
+    entities/builder_signal.cpp
+    entities/builder_signal.h
+    entities/builder_thruster.cpp
+    entities/builder_thruster.h
+    entities/builder_wire.cpp
+    entities/builder_wire.h
+    entities/builder_wheel.cpp
+    entities/builder_wheel.h
+    entities/builder_winch.cpp
+    entities/builder_winch.h
+    entities/physical_tool_selector.cpp
+    entities/physical_tool_selector.h
+    entities/signal_tool_selector.cpp
+    entities/signal_tool_selector.h
+    entities/tool_category_selector.cpp
+    entities/tool_category_selector.h
+    entities/builderpreview.cpp
+    entities/builderpreview.h
+    entities/character.cpp
+    entities/character.h
+    entities/demolish_preview.cpp
+    entities/demolish_preview.h
+    entities/door.cpp
+    entities/door.h
     entities/dragger.cpp
     entities/dragger.h
     entities/dragger_beam.cpp
@@ -2757,10 +2786,16 @@ if(SERVER)
     entities/gun.h
     entities/laser.cpp
     entities/laser.h
+    entities/flowing_freeze.cpp
+    entities/flowing_freeze.h
     entities/light.cpp
     entities/light.h
     entities/pickup.cpp
     entities/pickup.h
+    entities/physical_block.cpp
+    entities/physical_block.h
+    entities/previewable_entity.cpp
+    entities/previewable_entity.h
     entities/plasma.cpp
     entities/plasma.h
     entities/projectile.cpp
@@ -2781,6 +2816,7 @@ if(SERVER)
     gamemodes/builder.h
     gamemodes/breaking.cpp
     gamemodes/breaking.h
+
     gameworld.cpp
     gameworld.h
     mutes.cpp
@@ -2829,6 +2865,7 @@ if(SERVER)
     ${MYSQL_LIBRARIES}
     ${TARGET_ANTIBOT}
     rust_engine_shared
+    box2d
 
     ${LIBS}
   )
@@ -2875,6 +2912,7 @@ if(SERVER)
       PROPERTY OUTPUT_NAME ${SERVER_EXECUTABLE}
   )
   target_link_libraries(game-server ${LIBS_SERVER})
+  set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT game-server)
   list(APPEND TARGETS_OWN game-server)
   list(APPEND TARGETS_LINK game-server)
 

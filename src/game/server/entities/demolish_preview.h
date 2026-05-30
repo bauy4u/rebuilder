@@ -7,6 +7,15 @@ class CDemolishPreview : public CPreviewableEntity
 {  
 private:  
     class CBuilderBlock* m_pTargetBlock; // 当前瞄准的方块  
+    class CBuilderWinch* m_pTargetWinch;
+    class CBuilderSeat* m_pTargetSeat;
+    class CBuilderThruster* m_pTargetThruster;
+    class CBuilderWheel* m_pTargetWheel;
+    class CBuilderSignal* m_pTargetSignal;
+    class CBuilderRope* m_pTargetRope;
+    class CBuilderWire* m_pTargetWire;
+    vec2 m_MousePos;
+    vec2 m_TargetPreviewPos;
     void DrawDiagonalLasers(int SnappingClient); 
   
 public:  
@@ -22,6 +31,13 @@ public:
       
     // 拆除相关方法  
     CBuilderBlock* FindBlockAtPosition(vec2 Pos);  
+    CBuilderWinch* FindWinchAtPosition(vec2 Pos);
+    CBuilderSeat* FindSeatAtPosition(vec2 Pos);
+    CBuilderThruster* FindThrusterAtPosition(vec2 Pos);
+    CBuilderWheel* FindWheelAtPosition(vec2 Pos);
+    CBuilderSignal* FindSignalAtPosition(vec2 Pos);
+    CBuilderRope* FindRopeAtPosition(vec2 Pos, vec2 *pOutHit = nullptr);
+    CBuilderWire* FindWireAtPosition(vec2 Pos, vec2 *pOutHit = nullptr);
     vec2 SnapToGrid(vec2 Position) const;  
 };  
   

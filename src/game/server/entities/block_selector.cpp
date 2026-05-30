@@ -13,6 +13,7 @@ const BlockTypeRenderConfig CBlockSelector::s_BlockConfigs[] = {
     // BlockType 2: HOOK方块  
     {LASERTYPE_SHOTGUN, 0x00FF00, 0x00FFFF, 1.0f, 1.0f, "HOOK"},
     {LASERTYPE_RIFLE, 0xFFFF00, 0xFFFFFF, 1.0f, 1.0f, "SPEEDUP"},
+    {LASERTYPE_RIFLE, 0x66CCFF, 0xFFFFFF, 1.0f, 1.0f, "WEIGHT"},
 };  
   
 const int CBlockSelector::s_NumBlockTypes = sizeof(s_BlockConfigs) / sizeof(s_BlockConfigs[0]);
