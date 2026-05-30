@@ -10,8 +10,9 @@
 #include <algorithm>
 #include <cmath>
 
-static constexpr int FLOW_INTERVAL_TICKS = 20;
+static constexpr int FLOW_INTERVAL_TICKS = 35;
 static constexpr int MAX_FLOW_LEVEL = 6;
+static constexpr float FREEZE_RADIUS = 22.0f;
 
 CFlowingFreeze::CFlowingFreeze(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int Level, vec2 FlowDir) :
 	CEntity(pGameWorld, CGameWorld::ENTTYPE_FLAG, Pos, 16),
@@ -21,8 +22,10 @@ CFlowingFreeze::CFlowingFreeze(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, in
 	m_FlowDir(length_squared(FlowDir) > 0.0001f ? normalize(FlowDir) : vec2(0.0f, 1.0f))
 {
 	for(int i = 0; i < 4; i++)
-		m_LaserIds[i] = Server()->SnapNewId();
-	m_NextFlowTick = Server()->Tick() + FLOW_INTERVAL_TICKS;
+		m_LaserIds[i] = -1;
+	const int Gx = (int)floor(m_Pos.x / 32.0f);
+	const int Gy = (int)floor(m_Pos.y / 32.0f);
+	m_NextFlowTick = Server()->Tick() + FLOW_INTERVAL_TICKS + absolute((Gx * 17 + Gy * 31 + OwnerId * 13) % (FLOW_INTERVAL_TICKS / 2));
 	GameWorld()->InsertEntity(this);
 }
 
@@ -33,7 +36,19 @@ CFlowingFreeze::~CFlowingFreeze()
 		pController->UnregisterFlowingFreeze(this);
 
 	for(int Id : m_LaserIds)
-		Server()->SnapFreeId(Id);
+	{
+		if(Id >= 0)
+			Server()->SnapFreeId(Id);
+	}
+}
+
+int CFlowingFreeze::EnsureLaserId(int Index)
+{
+	if(Index < 0 || Index >= 4)
+		return -1;
+	if(m_LaserIds[Index] < 0)
+		m_LaserIds[Index] = Server()->SnapNewId();
+	return m_LaserIds[Index];
 }
 
 void CFlowingFreeze::TryFlowTo(int Dx, int Dy, int Level)
@@ -73,15 +88,17 @@ void CFlowingFreeze::Flow()
 void CFlowingFreeze::FreezeCharacters()
 {
 	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
+	CEntity *apEnts[MAX_CLIENTS];
+	const int Num = GameServer()->m_World.FindEntities(m_Pos, FREEZE_RADIUS, apEnts, MAX_CLIENTS, CGameWorld::ENTTYPE_CHARACTER);
 
-	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
-		pChar; pChar = (CCharacter *)pChar->TypeNext())
+	for(int i = 0; i < Num; i++)
 	{
+		CCharacter *pChar = (CCharacter *)apEnts[i];
 		if(!pChar->IsAlive() || !pChar->GetPlayer())
 			continue;
 		if(pController && !pController->IsBlockVisibleTo(m_OwnerId, pChar->GetPlayer()->GetCid()))
 			continue;
-		if(distance(pChar->GetPos(), m_Pos) < 22.0f)
+		if(distance(pChar->GetPos(), m_Pos) < FREEZE_RADIUS)
 			pChar->Freeze(3);
 	}
 }
@@ -101,11 +118,9 @@ void CFlowingFreeze::Snap(int SnappingClient)
 	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
 	if(pController && !pController->IsBlockVisibleTo(m_OwnerId, SnappingClient))
 		return;
-	if(NetworkClipped(SnappingClient))
-		return;
 
 	const int Version = GameServer()->GetClientVersion(SnappingClient);
-	const int Color = 0xFF0000;
+	const int Color = 0xFF3030;
 	const int Gx = (int)floor(m_Pos.x / 32.0f);
 	const int Gy = (int)floor(m_Pos.y / 32.0f);
 
@@ -128,8 +143,11 @@ void CFlowingFreeze::Snap(int SnappingClient)
 	auto BottomExposed = [&](int X, int Y) { return SameOwnerFreeze(X, Y) && !SameOwnerFreeze(X, Y + 1); };
 	auto LeftExposed = [&](int X, int Y) { return SameOwnerFreeze(X, Y) && !SameOwnerFreeze(X - 1, Y); };
 	auto RightExposed = [&](int X, int Y) { return SameOwnerFreeze(X, Y) && !SameOwnerFreeze(X + 1, Y); };
-	auto SnapLine = [&](int LaserId, vec2 From, vec2 To) {
+	auto SnapLine = [&](int LaserSlot, vec2 From, vec2 To) {
 		if(NetworkClippedLine(SnappingClient, From, To))
+			return;
+		const int LaserId = EnsureLaserId(LaserSlot);
+		if(LaserId < 0)
 			return;
 		GameServer()->SnapLaserObject(
 			CSnapContext(Version, Server()->IsSixup(SnappingClient), SnappingClient),
@@ -150,7 +168,7 @@ void CFlowingFreeze::Snap(int SnappingClient)
 			EndX++;
 		const vec2 From = Center(Gx, Gy) + vec2(-16.0f, TopOffset(Gx, Gy));
 		const vec2 To = Center(EndX, Gy) + vec2(16.0f, TopOffset(EndX, Gy));
-		SnapLine(m_LaserIds[0], From, To);
+		SnapLine(0, From, To);
 	}
 
 	if(RightExposed(Gx, Gy) && !RightExposed(Gx, Gy - 1))
@@ -160,7 +178,7 @@ void CFlowingFreeze::Snap(int SnappingClient)
 			EndY++;
 		const vec2 From = Center(Gx, Gy) + vec2(16.0f, TopOffset(Gx, Gy));
 		const vec2 To = Center(Gx, EndY) + vec2(16.0f, 16.0f);
-		SnapLine(m_LaserIds[1], From, To);
+		SnapLine(1, From, To);
 	}
 
 	if(BottomExposed(Gx, Gy) && !BottomExposed(Gx - 1, Gy))
@@ -170,7 +188,7 @@ void CFlowingFreeze::Snap(int SnappingClient)
 			EndX++;
 		const vec2 From = Center(Gx, Gy) + vec2(-16.0f, 16.0f);
 		const vec2 To = Center(EndX, Gy) + vec2(16.0f, 16.0f);
-		SnapLine(m_LaserIds[2], From, To);
+		SnapLine(2, From, To);
 	}
 
 	if(LeftExposed(Gx, Gy) && !LeftExposed(Gx, Gy - 1))
@@ -180,6 +198,6 @@ void CFlowingFreeze::Snap(int SnappingClient)
 			EndY++;
 		const vec2 From = Center(Gx, Gy) + vec2(-16.0f, TopOffset(Gx, Gy));
 		const vec2 To = Center(Gx, EndY) + vec2(-16.0f, 16.0f);
-		SnapLine(m_LaserIds[3], From, To);
+		SnapLine(3, From, To);
 	}
 }

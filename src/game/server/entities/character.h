@@ -66,6 +66,7 @@ public:
 	void HandleWeapons();
 	void HandleNinja();
 	void HandleJetpack();
+	void ConsumeWeaponWheelInput(int *pNextPresses, int *pPrevPresses);
 
 	void OnPredictedInput(const CNetObj_PlayerInput *pNewInput);
 	void OnDirectInput(const CNetObj_PlayerInput *pNewInput);
@@ -141,6 +142,8 @@ private:
 	CNetObj_PlayerInput m_LatestPrevPrevInput;
 	CNetObj_PlayerInput m_LatestPrevInput;
 	CNetObj_PlayerInput m_LatestInput;
+	int m_BufferedNextWeaponPresses;
+	int m_BufferedPrevWeaponPresses;
 
 	// input
 	CNetObj_PlayerInput m_PrevInput;
@@ -244,6 +247,7 @@ public:
 	void SetLastAction(int LastAction) { m_LastAction = LastAction; }
 	int GetArmor() const { return m_Armor; }
 	void SetArmor(int Armor) { m_Armor = Armor; }
+	int GetInputDirection() const { return m_Input.m_Direction; }
 	CCharacterCore GetCore() { return m_Core; }
 	void SetCore(CCharacterCore Core) { m_Core = Core; }
 	const CCharacterCore *Core() const { return &m_Core; }

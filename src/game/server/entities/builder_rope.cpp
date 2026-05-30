@@ -1,9 +1,15 @@
 #include "builder_rope.h"
 
+#include "builder_block.h"
+#include "builder_hinge.h"
 #include "builder_winch.h"
+#include "builder_seat.h"
+#include "builder_signal.h"
+#include "builder_thruster.h"
 #include "physical_block.h"
 
 #include <algorithm>
+#include <engine/shared/config.h>
 #include <game/generated/protocol.h>
 #include <game/server/gamecontext.h>
 #include <game/server/gamemodes/builder.h>
@@ -38,23 +44,40 @@ static bool SegmentsIntersect(vec2 A, vec2 B, vec2 C, vec2 D)
 	return t >= 0.0f && t <= 1.0f && u >= 0.0f && u <= 1.0f;
 }
 
+static bool ShouldRunBuilderRateTick(int Tick, int TickSpeed, int Tps)
+{
+	Tps = std::clamp(Tps, 1, maximum(TickSpeed, 1));
+	if(Tps >= TickSpeed)
+		return true;
+	const int PrevBucket = ((Tick - 1) * Tps) / TickSpeed;
+	const int CurBucket = (Tick * Tps) / TickSpeed;
+	return CurBucket != PrevBucket;
+}
+
+static CPhysicalBlock *GetAnchorPhysicalBody(const SBuilderRopeAnchor &Anchor)
+{
+	if(Anchor.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && Anchor.m_pBlock && !Anchor.m_pBlock->IsMarkedForDestroy())
+		return Anchor.m_pBlock;
+	if(Anchor.m_Type == ERopeAnchorType::WINCH && Anchor.m_pWinch)
+		return Anchor.m_pWinch->GetAttachedPhysicalBlock();
+	return nullptr;
+}
+
 CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB) :
 	CEntity(pGameWorld, CGameWorld::ENTTYPE_PROJECTILE, vec2(0.0f, 0.0f), 0),
 	m_OwnerId(OwnerId),
 	m_AnchorA(AnchorA),
 	m_AnchorB(AnchorB),
-	m_RestLength(32.0f),
-	m_BaseLength(32.0f),
-	m_LengthControl((32.0f + 960.0f) * 0.5f)
+	m_OriginalLength(32.0f),
+	m_RestLength(32.0f)
 {
 	vec2 PosA;
 	vec2 PosB;
 	if(GetAnchorPos(m_AnchorA, &PosA) && GetAnchorPos(m_AnchorB, &PosB))
 	{
 		m_Pos = (PosA + PosB) * 0.5f;
-		m_BaseLength = maximum(distance(PosA, PosB), 32.0f);
-		m_LengthControl = (32.0f + 960.0f) * 0.5f;
-		SetLengthFromControl(m_LengthControl);
+		m_OriginalLength = maximum(distance(PosA, PosB), 32.0f);
+		m_RestLength = m_OriginalLength;
 	}
 	GameWorld()->InsertEntity(this);
 	if(m_AnchorA.m_Type == ERopeAnchorType::WINCH && m_AnchorA.m_pWinch)
@@ -87,6 +110,8 @@ bool CBuilderRope::GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOu
 	}
 	if(Anchor.m_Type == ERopeAnchorType::BUILDER_BLOCK)
 	{
+		if(!Anchor.m_pBuilderBlock || Anchor.m_pBuilderBlock->IsMarkedForDestroy())
+			return false;
 		*pOutPos = Anchor.m_Pos;
 		return true;
 	}
@@ -95,6 +120,34 @@ bool CBuilderRope::GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOu
 		if(!Anchor.m_pWinch || Anchor.m_pWinch->IsMarkedForDestroy())
 			return false;
 		*pOutPos = Anchor.m_pWinch->GetAttachPos();
+		return true;
+	}
+	if(Anchor.m_Type == ERopeAnchorType::DRIVING_SEAT)
+	{
+		if(!Anchor.m_pSeat || Anchor.m_pSeat->IsMarkedForDestroy())
+			return false;
+		*pOutPos = Anchor.m_pSeat->GetAttachPos();
+		return true;
+	}
+	if(Anchor.m_Type == ERopeAnchorType::THRUSTER)
+	{
+		if(!Anchor.m_pThruster || Anchor.m_pThruster->IsMarkedForDestroy())
+			return false;
+		*pOutPos = Anchor.m_pThruster->GetAttachPos();
+		return true;
+	}
+	if(Anchor.m_Type == ERopeAnchorType::SIGNAL)
+	{
+		if(!Anchor.m_pSignal || Anchor.m_pSignal->IsMarkedForDestroy())
+			return false;
+		*pOutPos = Anchor.m_pSignal->GetAttachPos();
+		return true;
+	}
+	if(Anchor.m_Type == ERopeAnchorType::HINGE)
+	{
+		if(!Anchor.m_pHinge || Anchor.m_pHinge->IsMarkedForDestroy())
+			return false;
+		*pOutPos = Anchor.m_pHinge->GetAnchorPos();
 		return true;
 	}
 	if(Anchor.m_Type == ERopeAnchorType::PHYSICAL_BLOCK)
@@ -128,6 +181,22 @@ bool CBuilderRope::IsVisibleTo(int SnappingClient)
 		return false;
 	if(m_AnchorB.m_Type == ERopeAnchorType::WINCH && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
 		return false;
+	if(m_AnchorA.m_Type == ERopeAnchorType::DRIVING_SEAT && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorB.m_Type == ERopeAnchorType::DRIVING_SEAT && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorA.m_Type == ERopeAnchorType::THRUSTER && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorB.m_Type == ERopeAnchorType::THRUSTER && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorA.m_Type == ERopeAnchorType::SIGNAL && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorB.m_Type == ERopeAnchorType::SIGNAL && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorA.m_Type == ERopeAnchorType::HINGE && !pController->IsBlockVisibleTo(m_AnchorA.m_BlockOwner, SnappingClient))
+		return false;
+	if(m_AnchorB.m_Type == ERopeAnchorType::HINGE && !pController->IsBlockVisibleTo(m_AnchorB.m_BlockOwner, SnappingClient))
+		return false;
 	return true;
 }
 
@@ -153,32 +222,43 @@ void CBuilderRope::ApplyElasticForces(vec2 PosA, vec2 PosB)
 	if(Stretch <= 0.0f)
 		return;
 	const vec2 Dir = Delta / Len;
-	const float Pull = std::clamp(Stretch * 0.018f, 0.0f, 6.0f);
+	const float Pull = std::clamp(Stretch * 0.012f, 0.0f, 3.2f);
+	if(Stretch > maximum(320.0f, m_OriginalLength * 0.85f))
+	{
+		m_MarkedForDestroy = true;
+		return;
+	}
 
-	// Do not auto-break under normal winch operation. A shortened winch rope
-	// should pull physical blocks together instead of deleting itself when the
-	// current distance is far above the newly selected rest length.
-	if(m_AnchorA.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && m_AnchorA.m_pBlock && !m_AnchorA.m_pBlock->IsMarkedForDestroy())
-		m_AnchorA.m_pBlock->ApplyRopeForce(m_AnchorA.m_LocalPos, Dir * Pull);
-	if(m_AnchorB.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && m_AnchorB.m_pBlock && !m_AnchorB.m_pBlock->IsMarkedForDestroy())
-		m_AnchorB.m_pBlock->ApplyRopeForce(m_AnchorB.m_LocalPos, -Dir * Pull);
-	if(m_AnchorA.m_Type == ERopeAnchorType::WINCH && m_AnchorA.m_pWinch && !m_AnchorA.m_pWinch->IsMarkedForDestroy())
-		m_AnchorA.m_pWinch->ApplyRopeForce(Dir * Pull);
-	if(m_AnchorB.m_Type == ERopeAnchorType::WINCH && m_AnchorB.m_pWinch && !m_AnchorB.m_pWinch->IsMarkedForDestroy())
-		m_AnchorB.m_pWinch->ApplyRopeForce(-Dir * Pull);
-}
+	CPhysicalBlock *pBodyA = GetAnchorPhysicalBody(m_AnchorA);
+	CPhysicalBlock *pBodyB = GetAnchorPhysicalBody(m_AnchorB);
+	if(pBodyA && pBodyA == pBodyB)
+		return;
 
-void CBuilderRope::SetLengthFromControl(float Control)
-{
-	m_LengthControl = std::clamp(Control, 32.0f, 960.0f);
-	const float T = (m_LengthControl - 32.0f) / (960.0f - 32.0f);
-	const float Scale = maximum(0.05f, T * 2.0f);
-	m_RestLength = std::clamp(m_BaseLength * Scale, 4.0f, maximum(64.0f, m_BaseLength * 2.0f));
+	ApplyAnchorForce(m_AnchorA, Dir * Pull);
+	ApplyAnchorForce(m_AnchorB, -Dir * Pull);
 }
 
 void CBuilderRope::SetRestLength(float Length)
 {
-	SetLengthFromControl(Length);
+	const float MaxLength = maximum(m_OriginalLength * 2.0f, 32.0f);
+	m_RestLength = std::clamp(Length, 4.0f, MaxLength);
+}
+
+void CBuilderRope::SetRestScale(float Scale)
+{
+	SetRestLength(m_OriginalLength * std::clamp(Scale, 0.02f, 2.0f));
+}
+
+bool CBuilderRope::ApplyAnchorForce(const SBuilderRopeAnchor &Anchor, vec2 Force)
+{
+	if(Anchor.m_Type == ERopeAnchorType::PHYSICAL_BLOCK && Anchor.m_pBlock && !Anchor.m_pBlock->IsMarkedForDestroy())
+	{
+		Anchor.m_pBlock->ApplyRopeForce(Anchor.m_LocalPos, Force);
+		return true;
+	}
+	if(Anchor.m_Type == ERopeAnchorType::WINCH && Anchor.m_pWinch && !Anchor.m_pWinch->IsMarkedForDestroy())
+		return Anchor.m_pWinch->ApplyRopeForce(Force);
+	return false;
 }
 
 void CBuilderRope::OnWinchDestroyed(CBuilderWinch *pWinch)
@@ -190,6 +270,46 @@ void CBuilderRope::OnWinchDestroyed(CBuilderWinch *pWinch)
 	Reset();
 }
 
+bool CBuilderRope::MoveAnchorToPhysicalBlock(SBuilderRopeAnchor &Anchor, const std::set<CBuilderBlock *> &Group, CPhysicalBlock *pPhysicalBlock)
+{
+	if(Anchor.m_Type != ERopeAnchorType::BUILDER_BLOCK || !pPhysicalBlock || pPhysicalBlock->IsMarkedForDestroy())
+		return false;
+
+	bool Match = Anchor.m_pBuilderBlock && Group.find(Anchor.m_pBuilderBlock) != Group.end();
+	if(!Match)
+	{
+		for(CBuilderBlock *pBlock : Group)
+		{
+			if(!pBlock || pBlock->IsMarkedForDestroy())
+				continue;
+			const vec2 Delta = Anchor.m_Pos - pBlock->GetPos();
+			if(absolute(Delta.x) <= 18.0f && absolute(Delta.y) <= 18.0f)
+			{
+				Match = true;
+				break;
+			}
+		}
+	}
+	if(!Match)
+		return false;
+
+	const vec2 AnchorPos = Anchor.m_Pos;
+	Anchor = SBuilderRopeAnchor();
+	Anchor.m_Type = ERopeAnchorType::PHYSICAL_BLOCK;
+	Anchor.m_Pos = AnchorPos;
+	Anchor.m_pBlock = pPhysicalBlock;
+	Anchor.m_LocalPos = pPhysicalBlock->WorldToLocalAnchor(AnchorPos);
+	Anchor.m_BlockOwner = pPhysicalBlock->GetOwnerId();
+	Anchor.m_BlockType = pPhysicalBlock->GetBlockType();
+	return true;
+}
+
+void CBuilderRope::OnBuilderBlockGroupPhysicalized(const std::set<CBuilderBlock *> &Group, CPhysicalBlock *pPhysicalBlock)
+{
+	MoveAnchorToPhysicalBlock(m_AnchorA, Group, pPhysicalBlock);
+	MoveAnchorToPhysicalBlock(m_AnchorB, Group, pPhysicalBlock);
+}
+
 std::vector<vec2> CBuilderRope::BuildVisualPoints(vec2 PosA, vec2 PosB) const
 {
 	std::vector<vec2> vPoints;
@@ -197,12 +317,14 @@ std::vector<vec2> CBuilderRope::BuildVisualPoints(vec2 PosA, vec2 PosB) const
 	if(Len < 1.0f)
 		return vPoints;
 
-	static constexpr int MaxPoints = 24;
+	const float StretchRatio = m_RestLength > 1.0f ? std::clamp(Len / m_RestLength, 1.0f, 2.5f) : 2.5f;
+	const float Spacing = 32.0f * StretchRatio;
+	const int MaxPoints = std::clamp(g_Config.m_SvBuilderRopeMaxVisualPoints, 8, 96);
 	const vec2 Delta = PosB - PosA;
 	const vec2 Dir = Delta / Len;
 	const float Slack = maximum(0.0f, m_RestLength - Len);
 	const float Sag = minimum(48.0f, Slack * 0.22f + 4.0f);
-	const int PointCount = std::clamp((int)(Len / 48.0f) + 2, 2, MaxPoints);
+	const int PointCount = std::clamp((int)(Len / Spacing) + 2, 2, MaxPoints);
 
 	vPoints.reserve(PointCount);
 	for(int i = 0; i < PointCount; i++)
@@ -274,7 +396,8 @@ void CBuilderRope::Tick()
 		return;
 	}
 	m_Pos = (PosA + PosB) * 0.5f;
-	ApplyElasticForces(PosA, PosB);
+	if(ShouldRunBuilderRateTick(Server()->Tick(), Server()->TickSpeed(), g_Config.m_SvBuilderRopeTps))
+		ApplyElasticForces(PosA, PosB);
 }
 
 void CBuilderRope::Snap(int SnappingClient)

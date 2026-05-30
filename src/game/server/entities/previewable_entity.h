@@ -70,6 +70,7 @@ public:
 protected:  
     // 内部辅助方法  
     void DrawPreviewBorder(int SnappingClient);  
+	int PreviewAwareLaserType(bool Preview, int PlacedType) const;
     bool IsValidOwner();  
     vec2 CalculateMouseWorldPosition(class CCharacter *pCharacter);  
     bool IsMouseOverEntity(vec2 MousePos);  

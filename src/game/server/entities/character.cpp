@@ -38,6 +38,8 @@ CCharacter::CCharacter(CGameWorld *pWorld, CNetObj_PlayerInput LastInput) :
 	m_Input.m_TargetY = -1;
 
 	m_LatestPrevPrevInput = m_LatestPrevInput = m_LatestInput = m_PrevInput = m_SavedInput = m_Input;
+	m_BufferedNextWeaponPresses = 0;
+	m_BufferedPrevWeaponPresses = 0;
 
 	m_LastTimeCp = -1;
 	m_LastTimeCpBroadcasted = -1;
@@ -72,6 +74,8 @@ bool CCharacter::Spawn(CPlayer *pPlayer, vec2 Pos)
 
 	mem_zero(&m_LatestPrevPrevInput, sizeof(m_LatestPrevPrevInput));
 	m_LatestPrevPrevInput.m_TargetY = -1;
+	m_BufferedNextWeaponPresses = 0;
+	m_BufferedPrevWeaponPresses = 0;
 	m_NumInputs = 0;
 	m_SpawnTick = Server()->Tick();
 	m_WeaponChangeTick = Server()->Tick();
@@ -388,6 +392,10 @@ void CCharacter::HandleWeaponSwitch()
 	// select Weapon
 	int Next = CountInput(m_LatestPrevInput.m_NextWeapon, m_LatestInput.m_NextWeapon).m_Presses;
 	int Prev = CountInput(m_LatestPrevInput.m_PrevWeapon, m_LatestInput.m_PrevWeapon).m_Presses;
+	if(Next > 0 && Next < 128)
+		m_BufferedNextWeaponPresses = minimum(m_BufferedNextWeaponPresses + Next, 127);
+	if(Prev > 0 && Prev < 128)
+		m_BufferedPrevWeaponPresses = minimum(m_BufferedPrevWeaponPresses + Prev, 127);
 
 	if(Next < 128) // make sure we only try sane stuff
 	{
@@ -418,6 +426,16 @@ void CCharacter::HandleWeaponSwitch()
 		m_QueuedWeapon = WantedWeapon;
 
 	DoWeaponSwitch();
+}
+
+void CCharacter::ConsumeWeaponWheelInput(int *pNextPresses, int *pPrevPresses)
+{
+	if(pNextPresses)
+		*pNextPresses = m_BufferedNextWeaponPresses;
+	if(pPrevPresses)
+		*pPrevPresses = m_BufferedPrevWeaponPresses;
+	m_BufferedNextWeaponPresses = 0;
+	m_BufferedPrevWeaponPresses = 0;
 }
 
 void CCharacter::FireWeapon()

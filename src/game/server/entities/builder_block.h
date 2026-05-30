@@ -55,6 +55,15 @@ struct BlockTypeConfig {
     std::function<std::unique_ptr<IBlockBehavior>()> behaviorFactory; // 行为工厂函数  
 };
 
+enum EBuilderBlockType
+{
+	BUILDER_BLOCK_NOHOOK = 0,
+	BUILDER_BLOCK_FREEZE = 1,
+	BUILDER_BLOCK_HOOK = 2,
+	BUILDER_BLOCK_SPEEDUP = 3,
+	BUILDER_BLOCK_WEIGHT_PLATE = 4,
+};
+
 struct AdjacentResult {
     CBuilderBlock* Blocks[4];
     int Count;

@@ -2748,12 +2748,28 @@ if(SERVER)
     entities/rope_style_selector.h
     entities/builder_block.cpp
     entities/builder_block.h
+    entities/builder_hinge.cpp
+    entities/builder_hinge.h
     entities/builder_rope.cpp
     entities/builder_rope.h
+    entities/builder_seat.cpp
+    entities/builder_seat.h
+    entities/builder_signal.cpp
+    entities/builder_signal.h
+    entities/builder_thruster.cpp
+    entities/builder_thruster.h
+    entities/builder_wire.cpp
+    entities/builder_wire.h
+    entities/builder_wheel.cpp
+    entities/builder_wheel.h
     entities/builder_winch.cpp
     entities/builder_winch.h
     entities/physical_tool_selector.cpp
     entities/physical_tool_selector.h
+    entities/signal_tool_selector.cpp
+    entities/signal_tool_selector.h
+    entities/tool_category_selector.cpp
+    entities/tool_category_selector.h
     entities/builderpreview.cpp
     entities/builderpreview.h
     entities/character.cpp
@@ -2896,6 +2912,7 @@ if(SERVER)
       PROPERTY OUTPUT_NAME ${SERVER_EXECUTABLE}
   )
   target_link_libraries(game-server ${LIBS_SERVER})
+  set_property(DIRECTORY ${PROJECT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT game-server)
   list(APPEND TARGETS_OWN game-server)
   list(APPEND TARGETS_LINK game-server)
 

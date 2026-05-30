@@ -13,6 +13,7 @@ class CBuilderWinch : public CPreviewableEntity
 	CPhysicalBlock *m_pAttachedBlock;
 	CBuilderRope *m_pRope;
 	vec2 m_LocalPos;
+	int m_SignalStrength;
 	std::vector<int> m_LaserIds;
 
 	void EnsureLaserIds(int Count);
@@ -33,14 +34,19 @@ public:
 
 	vec2 GetAttachPos() const;
 	void AttachToPhysicalBlock(CPhysicalBlock *pBlock);
-	bool IsAttachedToPhysicalBlock() const { return m_pAttachedBlock != nullptr; }
-	void ApplyRopeForce(vec2 Force);
+	void DetachFromPhysicalBlock(vec2 AttachPos);
+	CPhysicalBlock *GetAttachedPhysicalBlock() const;
+	bool IsAttachedToPhysicalBlock() const { return GetAttachedPhysicalBlock() != nullptr; }
+	bool ApplyRopeForce(vec2 Force);
 	bool CanBindRope() const;
 	void BindRope(CBuilderRope *pRope);
 	void UnbindRope(CBuilderRope *pRope);
 	CBuilderRope *GetRope() const;
 	bool HasUsableRope() const;
 	bool IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit = nullptr) const;
+	void SetSignalStrength(int Strength);
+	int GetSignalStrength() const { return m_SignalStrength; }
+	void ApplySignalControl();
 };
 
 #endif // GAME_SERVER_ENTITIES_BUILDER_WINCH_H

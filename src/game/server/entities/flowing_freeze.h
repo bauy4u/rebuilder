@@ -11,6 +11,7 @@ class CFlowingFreeze : public CEntity
 	int m_LaserIds[4];
 	vec2 m_FlowDir;
 
+	int EnsureLaserId(int Index);
 	void Flow();
 	void TryFlowTo(int Dx, int Dy, int Level);
 	void FreezeCharacters();

@@ -87,6 +87,8 @@ void CGameContext::Construct(int Resetting)
 
 	mem_zero(&m_aLastPlayerInput, sizeof(m_aLastPlayerInput));
 	mem_zero(&m_aPlayerHasInput, sizeof(m_aPlayerHasInput));
+	mem_zero(&m_aLastPlayerDirectInput, sizeof(m_aLastPlayerDirectInput));
+	mem_zero(&m_aPlayerHasDirectInput, sizeof(m_aPlayerHasDirectInput));
 
 	m_pController = nullptr;
 
@@ -215,6 +217,18 @@ CNetObj_PlayerInput CGameContext::GetLastPlayerInput(int ClientId) const
 {
 	dbg_assert(0 <= ClientId && ClientId < MAX_CLIENTS, "invalid ClientId");
 	return m_aLastPlayerInput[ClientId];
+}
+
+CNetObj_PlayerInput CGameContext::GetLastPlayerDirectInput(int ClientId) const
+{
+	dbg_assert(0 <= ClientId && ClientId < MAX_CLIENTS, "invalid ClientId");
+	return m_aLastPlayerDirectInput[ClientId];
+}
+
+bool CGameContext::HasLastPlayerDirectInput(int ClientId) const
+{
+	dbg_assert(0 <= ClientId && ClientId < MAX_CLIENTS, "invalid ClientId");
+	return m_aPlayerHasDirectInput[ClientId];
 }
 
 class CCharacter *CGameContext::GetPlayerChar(int ClientId)
@@ -1387,9 +1401,23 @@ void CGameContext::OnClientPrepareInput(int ClientId, void *pInput)
 void CGameContext::OnClientDirectInput(int ClientId, const void *pInput)
 {
 	const CNetObj_PlayerInput *pPlayerInput = static_cast<const CNetObj_PlayerInput *>(pInput);
+	if(!pPlayerInput)
+		return;
 
-	if(!m_World.m_Paused)
-		m_apPlayers[ClientId]->OnDirectInput(pPlayerInput);
+	CPlayer *pPlayer = m_apPlayers[ClientId];
+	if(pPlayer)
+	{
+		mem_copy(&m_aLastPlayerDirectInput[ClientId], pPlayerInput, sizeof(m_aLastPlayerDirectInput[ClientId]));
+		m_aPlayerHasDirectInput[ClientId] = true;
+		if(pPlayer->GetTeam() == TEAM_SPECTATORS || pPlayer->IsPaused())
+		{
+			mem_copy(&m_aLastPlayerInput[ClientId], pPlayerInput, sizeof(m_aLastPlayerInput[ClientId]));
+			m_aPlayerHasInput[ClientId] = true;
+		}
+	}
+
+	if(!m_World.m_Paused && pPlayer)
+		pPlayer->OnDirectInput(pPlayerInput);
 
 	int Flags = pPlayerInput->m_PlayerFlags;
 	if((Flags & 256) || (Flags & 512))
@@ -1643,6 +1671,8 @@ void CGameContext::OnClientEnter(int ClientId)
 	CPlayer *pNewPlayer = m_apPlayers[ClientId];
 	mem_zero(&m_aLastPlayerInput[ClientId], sizeof(m_aLastPlayerInput[ClientId]));
 	m_aPlayerHasInput[ClientId] = false;
+	mem_zero(&m_aLastPlayerDirectInput[ClientId], sizeof(m_aLastPlayerDirectInput[ClientId]));
+	m_aPlayerHasDirectInput[ClientId] = false;
 
 	// new info for others
 	protocol7::CNetMsg_Sv_ClientInfo NewClientInfoMsg;
@@ -2154,6 +2184,11 @@ void CGameContext::OnMessage(int MsgId, CUnpacker *pUnpacker, int ClientId)
 				if(IsBuilderMode)
 				{
 					CGameControllerBuilder *pBuilderController = (CGameControllerBuilder*)m_pController;
+					if(pVoteMsg->m_Vote == -1)
+					{
+						pBuilderController->HandleF4Input(ClientId);
+						return; // 直接返回，不继续处理投票
+					}
 
 					dbg_msg("vote", "Builder mode detected, vote value: %d, build mode: %s",
 							pVoteMsg->m_Vote, pBuilderController->IsInBuildMode(ClientId) ? "Yes" : "No");
