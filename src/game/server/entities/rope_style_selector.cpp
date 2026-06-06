@@ -28,6 +28,8 @@ CRopeStyleSelector::~CRopeStyleSelector()
 
 int CRopeStyleSelector::GetLaserType() const
 {
+	if(m_Style == ROPETOOLMODE_SPRING)
+		return LASERTYPE_SHOTGUN;
 	return LASERTYPE_FREEZE;
 }
 
@@ -35,6 +37,8 @@ int CRopeStyleSelector::GetColor() const
 {
 	if(m_Style == ROPETOOLMODE_WIRE)
 		return 0x00FFFF;
+	if(m_Style == ROPETOOLMODE_SPRING)
+		return 0xFFD166;
 	return 0xBFE9FF;
 }
 
@@ -108,5 +112,6 @@ void CRopeStyleSelector::DrawPreview(int SnappingClient)
 	const vec2 Left = m_Pos + vec2(-22.0f * m_Scale, 24.0f * m_Scale);
 	const vec2 Right = m_Pos + vec2(22.0f * m_Scale, 24.0f * m_Scale);
 	GameServer()->SnapLaserObject(Ctx, m_LaserIds[6], Left, Right, Server()->Tick(), -1, LaserType, 0, Color);
-	GameServer()->SnapLaserObject(Ctx, m_LaserIds[7], m_Pos, m_Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LaserType, 0, Color);
+	const vec2 CenterEnd = m_Style == ROPETOOLMODE_SPRING ? m_Pos + vec2(0.0f, 18.0f * m_Scale) : m_Pos + vec2(1.0f, 0.0f);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[7], m_Pos, CenterEnd, Server()->Tick(), -1, LaserType, 0, Color);
 }

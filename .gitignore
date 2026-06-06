@@ -90,6 +90,9 @@ target
 /integration_test/*
 
 # IDE project files
+.agents/
+.claude/
+.codex-backups/
 .cache
 .cproject
 .cmake

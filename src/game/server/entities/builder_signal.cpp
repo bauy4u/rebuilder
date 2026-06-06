@@ -6,9 +6,11 @@
 #include "builder_thruster.h"
 #include "builder_wheel.h"
 #include "builder_winch.h"
+#include "physical_block.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <game/generated/protocol.h>
 #include <game/server/entities/character.h>
 #include <game/server/gamecontext.h>
@@ -17,6 +19,8 @@
 
 CBuilderSignal::CBuilderSignal(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int Tool, bool Preview) :
 	CPreviewableEntity(pGameWorld, CGameWorld::ENTTYPE_PICKUP, Pos, OwnerId, vec2(30.0f, 30.0f)),
+	m_pAttachedBlock(nullptr),
+	m_LocalPos(0.0f, 0.0f),
 	m_Tool(Tool),
 	m_InputStrength(0),
 	m_OutputStrength(0),
@@ -53,13 +57,128 @@ void CBuilderSignal::EnsureLaserIds(int Count)
 	}
 }
 
+vec2 CBuilderSignal::GetAttachPos() const
+{
+	if(m_pAttachedBlock && !m_pAttachedBlock->IsMarkedForDestroy())
+		return m_pAttachedBlock->LocalAnchorToWorld(m_LocalPos);
+	return m_Pos;
+}
+
+float CBuilderSignal::GetSignalAngle() const
+{
+	CPhysicalBlock *pBlock = GetAttachedPhysicalBlock();
+	return pBlock ? pBlock->GetAngle() : 0.0f;
+}
+
+void CBuilderSignal::AttachToPhysicalBlock(CPhysicalBlock *pBlock)
+{
+	if(!pBlock || pBlock->IsMarkedForDestroy())
+		return;
+	const vec2 AttachPos = GetAttachPos();
+	m_pAttachedBlock = pBlock;
+	m_LocalPos = pBlock->WorldToLocalAnchor(AttachPos);
+	m_Pos = AttachPos;
+}
+
+void CBuilderSignal::DetachFromPhysicalBlock(vec2 AttachPos)
+{
+	m_pAttachedBlock = nullptr;
+	m_LocalPos = vec2(0.0f, 0.0f);
+	m_Pos = vec2(floor(AttachPos.x / 32.0f) * 32.0f + 16.0f, floor(AttachPos.y / 32.0f) * 32.0f + 16.0f);
+}
+
+CPhysicalBlock *CBuilderSignal::GetAttachedPhysicalBlock() const
+{
+	if(!m_pAttachedBlock || m_pAttachedBlock->IsMarkedForDestroy())
+		return nullptr;
+	return m_pAttachedBlock;
+}
+
+CPhysicalBlock *CBuilderSignal::FindSensorPhysicalBlock(float Radius)
+{
+	if(CPhysicalBlock *pAttachedBlock = GetAttachedPhysicalBlock())
+		return pAttachedBlock;
+
+	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
+	CPhysicalBlock *pBestBlock = nullptr;
+	float BestDistSq = Radius * Radius;
+	const vec2 Pos = GetAttachPos();
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
+		if(!pBlock || pBlock->IsMarkedForDestroy())
+			continue;
+		if(pController && !pController->IsBlockVisibleTo(pBlock->GetOwnerId(), m_OwnerId))
+			continue;
+		const float DistSq = length_squared(pBlock->GetPos() - Pos);
+		if(DistSq >= BestDistSq)
+			continue;
+		BestDistSq = DistSq;
+		pBestBlock = pBlock;
+	}
+	return pBestBlock;
+}
+
+int CBuilderSignal::CalculateDistanceSensorStrength()
+{
+	constexpr float SensorRange = 320.0f;
+	const vec2 Pos = GetAttachPos();
+	float BestDist = SensorRange;
+
+	for(CCharacter *pChr = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
+		pChr; pChr = (CCharacter *)pChr->TypeNext())
+	{
+		if(!pChr->IsAlive())
+			continue;
+		BestDist = minimum(BestDist, distance(Pos, pChr->GetPos()));
+	}
+
+	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
+		if(!pBlock || pBlock->IsMarkedForDestroy() || pBlock == GetAttachedPhysicalBlock())
+			continue;
+		if(pController && !pController->IsBlockVisibleTo(pBlock->GetOwnerId(), m_OwnerId))
+			continue;
+		BestDist = minimum(BestDist, distance(Pos, pBlock->GetPos()));
+	}
+
+	return std::clamp((int)roundf((1.0f - BestDist / SensorRange) * 100.0f), 0, 100);
+}
+
+int CBuilderSignal::CalculateVelocitySensorStrength()
+{
+	CPhysicalBlock *pBlock = FindSensorPhysicalBlock(96.0f);
+	if(!pBlock)
+		return 0;
+	const float Speed = length(pBlock->GetVelocity()) + absolute(pBlock->GetAngularVelocity()) * 24.0f;
+	return std::clamp((int)roundf(Speed * 100.0f / 24.0f), 0, 100);
+}
+
+int CBuilderSignal::CalculateAngleSensorStrength()
+{
+	CPhysicalBlock *pBlock = FindSensorPhysicalBlock(96.0f);
+	if(!pBlock)
+		return 0;
+	float Angle = fmodf(pBlock->GetAngle(), 2.0f * pi);
+	if(Angle > pi)
+		Angle -= 2.0f * pi;
+	else if(Angle < -pi)
+		Angle += 2.0f * pi;
+	return std::clamp((int)roundf(absolute(Angle) * 100.0f / pi), 0, 100);
+}
+
 bool CBuilderSignal::CanSignalInput() const
 {
 	return m_Tool == SIGNALTOOL_SPLITTER || m_Tool == SIGNALTOOL_INVERTER ||
 		m_Tool == SIGNALTOOL_REPEATER || m_Tool == SIGNALTOOL_THRESHOLD ||
 		m_Tool == SIGNALTOOL_REGULATOR || m_Tool == SIGNALTOOL_DISPLAY ||
 		m_Tool == SIGNALTOOL_CAPACITOR || m_Tool == SIGNALTOOL_RESISTOR ||
-		m_Tool == SIGNALTOOL_PULSE;
+		m_Tool == SIGNALTOOL_PULSE || m_Tool == SIGNALTOOL_RANDOMIZER ||
+		m_Tool == SIGNALTOOL_LATCH;
 }
 
 bool CBuilderSignal::CanSignalOutput() const
@@ -70,7 +189,9 @@ bool CBuilderSignal::CanSignalOutput() const
 bool CBuilderSignal::IsSignalSource() const
 {
 	return m_Tool == SIGNALTOOL_PRESSURE || m_Tool == SIGNALTOOL_SWITCH ||
-		m_Tool == SIGNALTOOL_BUTTON || m_Tool == SIGNALTOOL_CLOCK;
+		m_Tool == SIGNALTOOL_BUTTON || m_Tool == SIGNALTOOL_CLOCK ||
+		m_Tool == SIGNALTOOL_DISTANCE_SENSOR || m_Tool == SIGNALTOOL_VELOCITY_SENSOR ||
+		m_Tool == SIGNALTOOL_ANGLE_SENSOR;
 }
 
 void CBuilderSignal::SetSignalInput(int Strength)
@@ -84,8 +205,9 @@ int CBuilderSignal::GetAdjacentThreshold()
 	if(!pController)
 		return 50;
 
-	const int Gx = (int)floor(m_Pos.x / 32.0f);
-	const int Gy = (int)floor(m_Pos.y / 32.0f);
+	const vec2 Pos = GetAttachPos();
+	const int Gx = (int)floor(Pos.x / 32.0f);
+	const int Gy = (int)floor(Pos.y / 32.0f);
 	int Threshold = 50;
 	for(int i = 0; i < 4; i++)
 	{
@@ -116,7 +238,7 @@ bool CBuilderSignal::HasAdjacentFullStrengthSource()
 		pSignal->RefreshSignalOutput();
 		if(pSignal->GetSignalOutputStrength() < 100)
 			continue;
-		const vec2 Delta = pSignal->GetAttachPos() - m_Pos;
+		const vec2 Delta = pSignal->GetAttachPos() - GetAttachPos();
 		const bool Horizontal = absolute(absolute(Delta.x) - 32.0f) <= 2.0f && absolute(Delta.y) <= 2.0f;
 		const bool Vertical = absolute(absolute(Delta.y) - 32.0f) <= 2.0f && absolute(Delta.x) <= 2.0f;
 		if(Horizontal || Vertical)
@@ -130,13 +252,14 @@ void CBuilderSignal::RefreshSignalOutput()
 	bool PressureActive = false;
 	if(m_Tool == SIGNALTOOL_PRESSURE)
 	{
+		const vec2 Pos = GetAttachPos();
 		for(CCharacter *pChr = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
 			pChr; pChr = (CCharacter *)pChr->TypeNext())
 		{
 			if(!pChr->IsAlive())
 				continue;
-			const vec2 Pos = pChr->GetPos();
-			if(absolute(Pos.x - m_Pos.x) <= 16.0f && absolute(Pos.y - m_Pos.y) <= 28.0f)
+			const vec2 ChrPos = pChr->GetPos();
+			if(absolute(ChrPos.x - Pos.x) <= 16.0f && absolute(ChrPos.y - Pos.y) <= 28.0f)
 			{
 				PressureActive = true;
 				break;
@@ -155,6 +278,12 @@ void CBuilderSignal::RefreshSignalOutput()
 		const int HalfPeriod = maximum(1, Server()->TickSpeed() / 2);
 		m_OutputStrength = ((Server()->Tick() / HalfPeriod) % 2) == 0 ? 100 : 0;
 	}
+	else if(m_Tool == SIGNALTOOL_DISTANCE_SENSOR)
+		m_OutputStrength = CalculateDistanceSensorStrength();
+	else if(m_Tool == SIGNALTOOL_VELOCITY_SENSOR)
+		m_OutputStrength = CalculateVelocitySensorStrength();
+	else if(m_Tool == SIGNALTOOL_ANGLE_SENSOR)
+		m_OutputStrength = CalculateAngleSensorStrength();
 	else if(m_Tool == SIGNALTOOL_INVERTER)
 		m_OutputStrength = 100 - std::clamp(m_InputStrength, 0, 100);
 	else if(m_Tool == SIGNALTOOL_REPEATER)
@@ -171,13 +300,19 @@ void CBuilderSignal::RefreshSignalOutput()
 		m_OutputStrength = (std::clamp(m_InputStrength, 0, 100) + 1) / 2;
 	else if(m_Tool == SIGNALTOOL_PULSE)
 		m_OutputStrength = Server()->Tick() < m_PulseUntilTick ? m_StoredStrength : 0;
+	else if(m_Tool == SIGNALTOOL_RANDOMIZER)
+		m_OutputStrength = m_StoredStrength;
+	else if(m_Tool == SIGNALTOOL_LATCH)
+		m_OutputStrength = m_Toggled ? 100 : 0;
 	else
 		m_OutputStrength = m_InputStrength;
 }
 
 void CBuilderSignal::CommitSignalState()
 {
-	if((m_Tool != SIGNALTOOL_CAPACITOR && m_Tool != SIGNALTOOL_PULSE) || m_LastStateCommitTick == Server()->Tick())
+	if((m_Tool != SIGNALTOOL_CAPACITOR && m_Tool != SIGNALTOOL_PULSE &&
+		   m_Tool != SIGNALTOOL_RANDOMIZER && m_Tool != SIGNALTOOL_LATCH) ||
+		m_LastStateCommitTick == Server()->Tick())
 		return;
 	m_LastStateCommitTick = Server()->Tick();
 	if(m_Tool == SIGNALTOOL_CAPACITOR)
@@ -201,6 +336,22 @@ void CBuilderSignal::CommitSignalState()
 		}
 		m_LastInputStrength = m_InputStrength;
 		m_OutputStrength = Server()->Tick() < m_PulseUntilTick ? m_StoredStrength : 0;
+		return;
+	}
+	if(m_Tool == SIGNALTOOL_RANDOMIZER)
+	{
+		if(m_InputStrength > 0 && m_LastInputStrength <= 0)
+			m_StoredStrength = rand() % 101;
+		m_LastInputStrength = m_InputStrength;
+		m_OutputStrength = m_StoredStrength;
+		return;
+	}
+	if(m_Tool == SIGNALTOOL_LATCH)
+	{
+		if(m_InputStrength > 0 && m_LastInputStrength <= 0)
+			m_Toggled = !m_Toggled;
+		m_LastInputStrength = m_InputStrength;
+		m_OutputStrength = m_Toggled ? 100 : 0;
 	}
 }
 
@@ -223,16 +374,17 @@ bool CBuilderSignal::Trigger(int ClientId)
 
 bool CBuilderSignal::IntersectSegment(vec2 From, vec2 To, vec2 *pOutHit) const
 {
+	const vec2 Pos = GetAttachPos();
 	const vec2 Delta = To - From;
 	const float LenSq = length_squared(Delta);
 	float t = 0.0f;
 	if(LenSq > 0.0001f)
-		t = std::clamp(dot(m_Pos - From, Delta) / LenSq, 0.0f, 1.0f);
+		t = std::clamp(dot(Pos - From, Delta) / LenSq, 0.0f, 1.0f);
 	const vec2 Closest = From + Delta * t;
-	if(distance(m_Pos, Closest) > 24.0f)
+	if(distance(Pos, Closest) > 24.0f)
 		return false;
 	if(pOutHit)
-		*pOutHit = m_Pos;
+		*pOutHit = Pos;
 	return true;
 }
 
@@ -247,6 +399,13 @@ void CBuilderSignal::Tick()
 		return;
 	}
 
+	if(m_pAttachedBlock && m_pAttachedBlock->IsMarkedForDestroy())
+	{
+		Reset();
+		return;
+	}
+	if(m_pAttachedBlock)
+		m_Pos = GetAttachPos();
 	RefreshSignalOutput();
 }
 
@@ -273,7 +432,7 @@ void CBuilderSignal::Snap(int SnappingClient)
 	DrawSignal(SnappingClient, false);
 }
 
-void CBuilderSignal::DrawSevenSegmentDigit(const CSnapContext &Ctx, int &IdIndex, vec2 Origin, int Digit, int Color)
+void CBuilderSignal::DrawSevenSegmentDigit(const CSnapContext &Ctx, int &IdIndex, vec2 Origin, int Digit, int Color, float Angle)
 {
 	static const int s_aMasks[10] = {
 		0x3F, // 0
@@ -296,19 +455,31 @@ void CBuilderSignal::DrawSevenSegmentDigit(const CSnapContext &Ctx, int &IdIndex
 		{vec2(0.0f, 5.0f), vec2(0.0f, 20.0f)},
 		{vec2(5.0f, 24.0f), vec2(25.0f, 24.0f)},
 	};
+	const float C = cosf(Angle);
+	const float S = sinf(Angle);
+	auto Rot = [C, S](vec2 Local) {
+		return vec2(Local.x * C - Local.y * S, Local.x * S + Local.y * C);
+	};
+	const bool UseMovingLaserSegments = IsAttachedToPhysicalBlock();
 
 	const int Mask = s_aMasks[std::clamp(Digit, 0, 9)];
 	for(int Segment = 0; Segment < 7; Segment++)
 	{
 		if((Mask & (1 << Segment)) == 0)
 			continue;
-		const vec2 From = Origin + aSegments[Segment][0];
-		const vec2 To = Origin + aSegments[Segment][1];
+		const vec2 From = Origin + Rot(aSegments[Segment][0]);
+		const vec2 To = Origin + Rot(aSegments[Segment][1]);
+		if(UseMovingLaserSegments)
+		{
+			GameServer()->SnapLaserObject(Ctx, m_vLaserIds[IdIndex++], From, To, Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+			continue;
+		}
 		for(int Step = 0; Step < 3; Step++)
 		{
 			const float t = 0.2f + Step * 0.3f;
 			const vec2 Pos = From + (To - From) * t;
-			CNetObj_Projectile *pProj = Server()->SnapNewItem<CNetObj_Projectile>(m_vLaserIds[IdIndex++]);
+			const int SnapId = m_vLaserIds[IdIndex++];
+			CNetObj_Projectile *pProj = Server()->SnapNewItem<CNetObj_Projectile>(SnapId);
 			if(!pProj)
 				continue;
 			pProj->m_X = (int)Pos.x;
@@ -321,16 +492,21 @@ void CBuilderSignal::DrawSevenSegmentDigit(const CSnapContext &Ctx, int &IdIndex
 	}
 }
 
-void CBuilderSignal::DrawStrengthDisplay(const CSnapContext &Ctx, int StartId, int Color)
+void CBuilderSignal::DrawStrengthDisplay(const CSnapContext &Ctx, int StartId, int Color, float Angle)
 {
-	(void)Color;
 	int IdIndex = StartId;
 	const int Value = std::clamp(m_InputStrength, 0, 99);
 	const int Tens = (Value / 10) % 10;
 	const int Ones = Value % 10;
-	const vec2 Base = m_Pos + vec2(-35.0f, -88.0f);
-	DrawSevenSegmentDigit(Ctx, IdIndex, Base, Tens, Color);
-	DrawSevenSegmentDigit(Ctx, IdIndex, Base + vec2(40.0f, 0.0f), Ones, Color);
+	const float C = cosf(Angle);
+	const float S = sinf(Angle);
+	auto Rot = [C, S](vec2 Local) {
+		return vec2(Local.x * C - Local.y * S, Local.x * S + Local.y * C);
+	};
+	const vec2 Pos = GetAttachPos();
+	const vec2 Base = Pos + Rot(vec2(-35.0f, -88.0f));
+	DrawSevenSegmentDigit(Ctx, IdIndex, Base, Tens, Color, Angle);
+	DrawSevenSegmentDigit(Ctx, IdIndex, Base + Rot(vec2(40.0f, 0.0f)), Ones, Color, Angle);
 }
 
 void CBuilderSignal::DrawSignal(int SnappingClient, bool Preview)
@@ -342,79 +518,122 @@ void CBuilderSignal::DrawSignal(int SnappingClient, bool Preview)
 	const int Color = Preview ? 0xFFFFFF : (Active ? 0xBFE9FF : 0x606060);
 	const int RifleType = PreviewAwareLaserType(Preview, LASERTYPE_RIFLE);
 	const int ShotgunType = PreviewAwareLaserType(Preview, LASERTYPE_SHOTGUN);
+	const vec2 Pos = GetAttachPos();
+	const float Angle = Preview ? 0.0f : GetSignalAngle();
+	const float C = cosf(Angle);
+	const float S = sinf(Angle);
+	auto Rot = [C, S](vec2 Local) {
+		return vec2(Local.x * C - Local.y * S, Local.x * S + Local.y * C);
+	};
+	auto W = [Pos, &Rot](vec2 Local) {
+		return Pos + Rot(Local);
+	};
 	constexpr float TwoPi = 6.28318530718f;
 	for(int i = 0; i < 4; i++)
 	{
 		const float A = i * TwoPi / 4.0f + 0.78539816f;
 		const float B = (i + 1) * TwoPi / 4.0f + 0.78539816f;
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[i], m_Pos + vec2(cosf(A), sinf(A)) * 18.0f, m_Pos + vec2(cosf(B), sinf(B)) * 18.0f, Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[i], W(vec2(cosf(A), sinf(A)) * 18.0f), W(vec2(cosf(B), sinf(B)) * 18.0f), Server()->Tick(), -1, RifleType, 0, Color);
 	}
 	if(m_Tool == SIGNALTOOL_PRESSURE)
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-13.0f, 0.0f), m_Pos + vec2(13.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-13.0f, 0.0f)), W(vec2(13.0f, 0.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
 	else if(m_Tool == SIGNALTOOL_SWITCH)
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-10.0f, 10.0f), m_Pos + vec2(10.0f, -10.0f), Server()->Tick(), -1, ShotgunType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-10.0f, 10.0f)), W(vec2(10.0f, -10.0f)), Server()->Tick(), -1, ShotgunType, 0, Color);
 	else if(m_Tool == SIGNALTOOL_BUTTON)
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos, m_Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], Pos, W(vec2(1.0f, 0.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
 	else if(m_Tool == SIGNALTOOL_INVERTER)
 	{
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-12.0f, 0.0f), m_Pos + vec2(0.0f, -12.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + vec2(0.0f, -12.0f), m_Pos + vec2(12.0f, 0.0f), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-12.0f, 0.0f)), W(vec2(0.0f, -12.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(0.0f, -12.0f)), W(vec2(12.0f, 0.0f)), Server()->Tick(), -1, RifleType, 0, Color);
 	}
 	else if(m_Tool == SIGNALTOOL_REPEATER)
 	{
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-13.0f, -5.0f), m_Pos + vec2(13.0f, -5.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + vec2(-13.0f, 5.0f), m_Pos + vec2(13.0f, 5.0f), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-13.0f, -5.0f)), W(vec2(13.0f, -5.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(-13.0f, 5.0f)), W(vec2(13.0f, 5.0f)), Server()->Tick(), -1, RifleType, 0, Color);
 	}
 	else if(m_Tool == SIGNALTOOL_THRESHOLD)
 	{
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-12.0f, 8.0f), m_Pos + vec2(0.0f, -8.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + vec2(0.0f, -8.0f), m_Pos + vec2(12.0f, 8.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + vec2(-10.0f, 8.0f), m_Pos + vec2(10.0f, 8.0f), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-12.0f, 8.0f)), W(vec2(0.0f, -8.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(0.0f, -8.0f)), W(vec2(12.0f, 8.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], W(vec2(-10.0f, 8.0f)), W(vec2(10.0f, 8.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
 	}
 	else if(m_Tool == SIGNALTOOL_REGULATOR)
 	{
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-11.0f, -8.0f), m_Pos + vec2(11.0f, -8.0f), Server()->Tick(), -1, ShotgunType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + vec2(-11.0f, 8.0f), m_Pos + vec2(11.0f, 8.0f), Server()->Tick(), -1, ShotgunType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + vec2(-8.0f, -11.0f), m_Pos + vec2(-8.0f, 11.0f), Server()->Tick(), -1, ShotgunType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], m_Pos + vec2(8.0f, -11.0f), m_Pos + vec2(8.0f, 11.0f), Server()->Tick(), -1, ShotgunType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-11.0f, -8.0f)), W(vec2(11.0f, -8.0f)), Server()->Tick(), -1, ShotgunType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(-11.0f, 8.0f)), W(vec2(11.0f, 8.0f)), Server()->Tick(), -1, ShotgunType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], W(vec2(-8.0f, -11.0f)), W(vec2(-8.0f, 11.0f)), Server()->Tick(), -1, ShotgunType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], W(vec2(8.0f, -11.0f)), W(vec2(8.0f, 11.0f)), Server()->Tick(), -1, ShotgunType, 0, Color);
 	}
 	else if(m_Tool == SIGNALTOOL_DISPLAY)
 	{
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-15.0f, -11.0f), m_Pos + vec2(15.0f, -11.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + vec2(-15.0f, 11.0f), m_Pos + vec2(15.0f, 11.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		DrawStrengthDisplay(Ctx, 6, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-15.0f, -11.0f)), W(vec2(15.0f, -11.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(-15.0f, 11.0f)), W(vec2(15.0f, 11.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		DrawStrengthDisplay(Ctx, 6, Color, Angle);
 	}
 	else if(m_Tool == SIGNALTOOL_CAPACITOR)
 	{
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-12.0f, -10.0f), m_Pos + vec2(-12.0f, 10.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + vec2(12.0f, -10.0f), m_Pos + vec2(12.0f, 10.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + vec2(-5.0f, 0.0f), m_Pos + vec2(5.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-12.0f, -10.0f)), W(vec2(-12.0f, 10.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(12.0f, -10.0f)), W(vec2(12.0f, 10.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], W(vec2(-5.0f, 0.0f)), W(vec2(5.0f, 0.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
 	}
 	else if(m_Tool == SIGNALTOOL_RESISTOR)
 	{
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-13.0f, 0.0f), m_Pos + vec2(-6.0f, -7.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + vec2(-6.0f, -7.0f), m_Pos + vec2(0.0f, 7.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + vec2(0.0f, 7.0f), m_Pos + vec2(6.0f, -7.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], m_Pos + vec2(6.0f, -7.0f), m_Pos + vec2(13.0f, 0.0f), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-13.0f, 0.0f)), W(vec2(-6.0f, -7.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(-6.0f, -7.0f)), W(vec2(0.0f, 7.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], W(vec2(0.0f, 7.0f)), W(vec2(6.0f, -7.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], W(vec2(6.0f, -7.0f)), W(vec2(13.0f, 0.0f)), Server()->Tick(), -1, RifleType, 0, Color);
 	}
 	else if(m_Tool == SIGNALTOOL_PULSE)
 	{
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-13.0f, 8.0f), m_Pos + vec2(-5.0f, 8.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + vec2(-5.0f, 8.0f), m_Pos + vec2(-5.0f, -8.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + vec2(-5.0f, -8.0f), m_Pos + vec2(7.0f, -8.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], m_Pos + vec2(7.0f, -8.0f), m_Pos + vec2(7.0f, 8.0f), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-13.0f, 8.0f)), W(vec2(-5.0f, 8.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(-5.0f, 8.0f)), W(vec2(-5.0f, -8.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], W(vec2(-5.0f, -8.0f)), W(vec2(7.0f, -8.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], W(vec2(7.0f, -8.0f)), W(vec2(7.0f, 8.0f)), Server()->Tick(), -1, RifleType, 0, Color);
 	}
 	else if(m_Tool == SIGNALTOOL_CLOCK)
 	{
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos, m_Pos + vec2(0.0f, -11.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos, m_Pos + vec2(10.0f, 4.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + vec2(-1.0f, 0.0f), m_Pos + vec2(1.0f, 0.0f), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], Pos, W(vec2(0.0f, -11.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], Pos, W(vec2(10.0f, 4.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], W(vec2(-1.0f, 0.0f)), W(vec2(1.0f, 0.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
+	else if(m_Tool == SIGNALTOOL_DISTANCE_SENSOR)
+	{
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-12.0f, 10.0f)), W(vec2(12.0f, -10.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(-4.0f, 10.0f)), W(vec2(12.0f, 10.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], W(vec2(12.0f, -10.0f)), W(vec2(12.0f, 10.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
+	else if(m_Tool == SIGNALTOOL_VELOCITY_SENSOR)
+	{
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-14.0f, 8.0f)), W(vec2(4.0f, 8.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(4.0f, 8.0f)), W(vec2(-2.0f, 2.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], W(vec2(4.0f, 8.0f)), W(vec2(-2.0f, 14.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], W(vec2(-10.0f, -8.0f)), W(vec2(12.0f, -8.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
+	else if(m_Tool == SIGNALTOOL_ANGLE_SENSOR)
+	{
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-12.0f, 10.0f)), Pos, Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], Pos, W(vec2(12.0f, 10.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], Pos, W(vec2(0.0f, -13.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
+	else if(m_Tool == SIGNALTOOL_RANDOMIZER)
+	{
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-12.0f, -9.0f)), W(vec2(-2.0f, 1.0f)), Server()->Tick(), -1, ShotgunType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(-2.0f, 1.0f)), W(vec2(-12.0f, 11.0f)), Server()->Tick(), -1, ShotgunType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], W(vec2(4.0f, -11.0f)), W(vec2(12.0f, -3.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], W(vec2(4.0f, 9.0f)), W(vec2(12.0f, 1.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
+	else if(m_Tool == SIGNALTOOL_LATCH)
+	{
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-12.0f, -10.0f)), W(vec2(-12.0f, 10.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], W(vec2(-12.0f, -10.0f)), W(vec2(4.0f, -10.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], W(vec2(4.0f, -10.0f)), W(vec2(4.0f, 10.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], W(vec2(4.0f, 0.0f)), W(vec2(13.0f, 0.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
 	}
 	else
 	{
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + vec2(-13.0f, 0.0f), m_Pos + vec2(13.0f, 0.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos, m_Pos + vec2(0.0f, -13.0f), Server()->Tick(), -1, RifleType, 0, Color);
-		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos, m_Pos + vec2(0.0f, 13.0f), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], W(vec2(-13.0f, 0.0f)), W(vec2(13.0f, 0.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], Pos, W(vec2(0.0f, -13.0f)), Server()->Tick(), -1, RifleType, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], Pos, W(vec2(0.0f, 13.0f)), Server()->Tick(), -1, RifleType, 0, Color);
 	}
 }
 

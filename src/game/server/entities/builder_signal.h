@@ -6,9 +6,12 @@
 #include <vector>
 
 struct CSnapContext;
+class CPhysicalBlock;
 
 class CBuilderSignal : public CPreviewableEntity
 {
+	CPhysicalBlock *m_pAttachedBlock;
+	vec2 m_LocalPos;
 	int m_Tool;
 	int m_InputStrength;
 	int m_OutputStrength;
@@ -21,8 +24,12 @@ class CBuilderSignal : public CPreviewableEntity
 
 	void EnsureLaserIds(int Count);
 	void DrawSignal(int SnappingClient, bool Preview);
-	void DrawSevenSegmentDigit(const CSnapContext &Ctx, int &IdIndex, vec2 Origin, int Digit, int Color);
-	void DrawStrengthDisplay(const CSnapContext &Ctx, int StartId, int Color);
+	void DrawSevenSegmentDigit(const CSnapContext &Ctx, int &IdIndex, vec2 Origin, int Digit, int Color, float Angle);
+	void DrawStrengthDisplay(const CSnapContext &Ctx, int StartId, int Color, float Angle);
+	CPhysicalBlock *FindSensorPhysicalBlock(float Radius);
+	int CalculateDistanceSensorStrength();
+	int CalculateVelocitySensorStrength();
+	int CalculateAngleSensorStrength();
 	int GetAdjacentThreshold();
 	bool HasAdjacentFullStrengthSource();
 
@@ -38,7 +45,13 @@ public:
 	bool CanPlaceAt(vec2 Pos) override;
 	void OnPreviewUpdate(vec2 MousePos) override;
 
-	vec2 GetAttachPos() const { return m_Pos; }
+	vec2 GetAttachPos() const;
+	vec2 GetLocalAnchor() const { return m_LocalPos; }
+	float GetSignalAngle() const;
+	void AttachToPhysicalBlock(CPhysicalBlock *pBlock);
+	void DetachFromPhysicalBlock(vec2 AttachPos);
+	CPhysicalBlock *GetAttachedPhysicalBlock() const;
+	bool IsAttachedToPhysicalBlock() const { return GetAttachedPhysicalBlock() != nullptr; }
 	int GetSignalTool() const { return m_Tool; }
 	bool CanSignalInput() const;
 	bool CanSignalOutput() const;

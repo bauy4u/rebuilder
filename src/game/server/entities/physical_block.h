@@ -30,6 +30,7 @@ class CPhysicalBlock : public CEntity
 	bool m_aHookedByCharacter[MAX_CLIENTS];
 	int m_LastThrusterImpulseTick;
 	int m_ThrusterImpulsesThisTick;
+	int m_MoveOwnerId;
 
 	void InitializeShape(const std::vector<vec2> &vLocalCells);
 	bool HasLocalCellAt(vec2 LocalCell) const;
@@ -51,6 +52,8 @@ class CPhysicalBlock : public CEntity
 	vec2 ClampPointInsideBodyBounds(vec2 Pos) const;
 	bool IntersectBodyOutline(vec2 From, vec2 To, vec2 *pOutBefore) const;
 	bool IntersectHookSegment(vec2 From, vec2 To, vec2 *pOutHit) const;
+	bool CollidesWithMapOrBuilderAt(vec2 Pos, float Angle, int ClientId);
+	bool CollidesWithPhysicalBlocksAt(vec2 Pos, float Angle);
 	bool ResolveCharacterOutlineContacts(vec2 PrevCharPos, vec2 *pCharPos, vec2 *pCharVel);
 	bool IsHookable() const;
 	float GetPhysicsDensity() const;
@@ -88,8 +91,16 @@ public:
 	void SetVelocity(vec2 Vel) { m_Vel = Vel; }
 	vec2 GetSize() const { return m_Size; }
 	float GetAngle() const { return m_Angle; }
+	float GetAngularVelocity() const { return m_AngularVel; }
 	int GetBlockType() const { return m_BlockType; }
 	const std::vector<vec2> &GetLocalCells() const { return m_vLocalCells; }
+	bool IsBeingMoved() const { return m_MoveOwnerId >= 0; }
+	int GetMoveOwnerId() const { return m_MoveOwnerId; }
+	bool ContainsPoint(vec2 Pos) const;
+	bool CanMoveTo(vec2 Pos, float Angle, int ClientId);
+	void BeginBuilderMove(int ClientId);
+	void UpdateBuilderMove(vec2 Pos, float Angle);
+	void EndBuilderMove(bool KeepPose);
 	bool BlocksFlowAtGrid(int gx, int gy) const;
 	bool IntersectRopeSegment(vec2 From, vec2 To, vec2 *pOutHit) const;
 	vec2 WorldToLocalAnchor(vec2 Pos) const;

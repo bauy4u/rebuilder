@@ -766,6 +766,13 @@ void CGameContext::SendMotd(int ClientId) const
 	Server()->SendPackMsg(&Msg, MSGFLAG_VITAL, ClientId);
 }
 
+void CGameContext::SendMotdText(int ClientId, const char *pMessage) const
+{
+	CNetMsg_Sv_Motd Msg;
+	Msg.m_pMessage = pMessage ? pMessage : "";
+	Server()->SendPackMsg(&Msg, MSGFLAG_VITAL, ClientId);
+}
+
 void CGameContext::SendSettings(int ClientId) const
 {
 	protocol7::CNetMsg_Sv_ServerSettings Msg;
@@ -2196,7 +2203,7 @@ void CGameContext::OnMessage(int MsgId, CUnpacker *pUnpacker, int ClientId)
 					CCharacter *pChr = GetPlayerChar(ClientId);
 					const bool CanUseBuilderF3 = pBuilderController->IsInBuildMode(ClientId) ||
 						pBuilderController->IsInSelectionMode(ClientId) ||
-						(pChr && (pChr->GetActiveWeapon() == WEAPON_SHOTGUN || pChr->GetActiveWeapon() == WEAPON_GRENADE));
+						(pChr && (pChr->GetActiveWeapon() == WEAPON_SHOTGUN || pChr->GetActiveWeapon() == WEAPON_GRENADE || pChr->GetActiveWeapon() == WEAPON_LASER));
 					if(CanUseBuilderF3 && pVoteMsg->m_Vote == 1)
 					{
 						pBuilderController->HandleF3Input(ClientId);

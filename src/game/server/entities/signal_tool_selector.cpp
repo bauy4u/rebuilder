@@ -159,6 +159,39 @@ void CSignalToolSelector::DrawIcon(int SnappingClient)
 		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos, m_Pos + RotateLocal(vec2(10.0f, 4.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
 		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + RotateLocal(vec2(-1.0f, 0.0f)), m_Pos + RotateLocal(vec2(1.0f, 0.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
 	}
+	else if(m_Tool == SIGNALTOOL_DISTANCE_SENSOR)
+	{
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + RotateLocal(vec2(-12.0f, 10.0f)), m_Pos + RotateLocal(vec2(12.0f, -10.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + RotateLocal(vec2(-4.0f, 10.0f)), m_Pos + RotateLocal(vec2(12.0f, 10.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + RotateLocal(vec2(12.0f, -10.0f)), m_Pos + RotateLocal(vec2(12.0f, 10.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
+	else if(m_Tool == SIGNALTOOL_VELOCITY_SENSOR)
+	{
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + RotateLocal(vec2(-14.0f, 8.0f)), m_Pos + RotateLocal(vec2(4.0f, 8.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + RotateLocal(vec2(4.0f, 8.0f)), m_Pos + RotateLocal(vec2(-2.0f, 2.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + RotateLocal(vec2(4.0f, 8.0f)), m_Pos + RotateLocal(vec2(-2.0f, 14.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], m_Pos + RotateLocal(vec2(-10.0f, -8.0f)), m_Pos + RotateLocal(vec2(12.0f, -8.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
+	else if(m_Tool == SIGNALTOOL_ANGLE_SENSOR)
+	{
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + RotateLocal(vec2(-12.0f, 10.0f)), m_Pos, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos, m_Pos + RotateLocal(vec2(12.0f, 10.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos, m_Pos + RotateLocal(vec2(0.0f, -13.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
+	else if(m_Tool == SIGNALTOOL_RANDOMIZER)
+	{
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + RotateLocal(vec2(-12.0f, -9.0f)), m_Pos + RotateLocal(vec2(-2.0f, 1.0f)), Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + RotateLocal(vec2(-2.0f, 1.0f)), m_Pos + RotateLocal(vec2(-12.0f, 11.0f)), Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + RotateLocal(vec2(4.0f, -11.0f)), m_Pos + RotateLocal(vec2(12.0f, -3.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], m_Pos + RotateLocal(vec2(4.0f, 9.0f)), m_Pos + RotateLocal(vec2(12.0f, 1.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
+	else if(m_Tool == SIGNALTOOL_LATCH)
+	{
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + RotateLocal(vec2(-12.0f, -10.0f)), m_Pos + RotateLocal(vec2(-12.0f, 10.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + RotateLocal(vec2(-12.0f, -10.0f)), m_Pos + RotateLocal(vec2(4.0f, -10.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + RotateLocal(vec2(4.0f, -10.0f)), m_Pos + RotateLocal(vec2(4.0f, 10.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], m_Pos + RotateLocal(vec2(4.0f, 0.0f)), m_Pos + RotateLocal(vec2(13.0f, 0.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	}
 	else
 	{
 		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + RotateLocal(vec2(-13.0f, 0.0f)), m_Pos + RotateLocal(vec2(13.0f, 0.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);

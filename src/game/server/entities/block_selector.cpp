@@ -13,7 +13,7 @@ const BlockTypeRenderConfig CBlockSelector::s_BlockConfigs[] = {
     // BlockType 2: HOOK方块  
     {LASERTYPE_SHOTGUN, 0x00FF00, 0x00FFFF, 1.0f, 1.0f, "HOOK"},
     {LASERTYPE_RIFLE, 0xFFFF00, 0xFFFFFF, 1.0f, 1.0f, "SPEEDUP"},
-    {LASERTYPE_RIFLE, 0x66CCFF, 0xFFFFFF, 1.0f, 1.0f, "WEIGHT"},
+    {LASERTYPE_RIFLE, 0x66CCFF, 0xFFFFFF, 1.0f, 1.0f, "BLUEPRINT"},
 };  
   
 const int CBlockSelector::s_NumBlockTypes = sizeof(s_BlockConfigs) / sizeof(s_BlockConfigs[0]);
@@ -119,6 +119,8 @@ void CBlockSelector::Snap(int SnappingClient)
       
     if(m_BlockType == 3)
     	DrawRotatingArrow(SnappingClient);
+    else if(m_BlockType == 4)
+	    DrawBlueprintIcon(SnappingClient);
     else
     	DrawRotatingCube(SnappingClient);
 }  
@@ -247,6 +249,40 @@ void CBlockSelector::DrawRotatingArrow(int SnappingClient)
 		CSnapContext(SnappingClientVersion, Server()->IsSixup(SnappingClient), SnappingClient),
 		m_LaserIds[2], Vertex, Back, Server()->Tick(), -1,
 		config.laserType, 0, m_IsHovered ? config.hoverColor : config.normalColor);
+}
+
+void CBlockSelector::DrawBlueprintIcon(int SnappingClient)
+{
+	if(m_BlockType < 0 || m_BlockType >= s_NumBlockTypes)
+		return;
+	const BlockTypeRenderConfig& config = s_BlockConfigs[m_BlockType];
+	const int Color = m_IsHovered ? config.hoverColor : config.normalColor;
+	const float S = m_Scale;
+	const vec2 aCorners[4] = {
+		m_Pos + vec2(-18.0f, -22.0f) * S,
+		m_Pos + vec2(12.0f, -22.0f) * S,
+		m_Pos + vec2(20.0f, -14.0f) * S,
+		m_Pos + vec2(20.0f, 22.0f) * S,
+	};
+	const vec2 BottomLeft = m_Pos + vec2(-18.0f, 22.0f) * S;
+	const vec2 FoldA = m_Pos + vec2(12.0f, -22.0f) * S;
+	const vec2 FoldB = m_Pos + vec2(12.0f, -14.0f) * S;
+	const vec2 FoldC = m_Pos + vec2(20.0f, -14.0f) * S;
+
+	while(m_LaserIds.size() < 9)
+		m_LaserIds.push_back(Server()->SnapNewId());
+
+	int Ver = GameServer()->GetClientVersion(SnappingClient);
+	CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[0], aCorners[0], aCorners[1], Server()->Tick(), -1, config.laserType, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[1], aCorners[1], aCorners[2], Server()->Tick(), -1, config.laserType, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[2], aCorners[2], aCorners[3], Server()->Tick(), -1, config.laserType, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[3], aCorners[3], BottomLeft, Server()->Tick(), -1, config.laserType, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[4], BottomLeft, aCorners[0], Server()->Tick(), -1, config.laserType, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[5], FoldA, FoldB, Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[6], FoldB, FoldC, Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[7], m_Pos + vec2(-9.0f, -2.0f) * S, m_Pos + vec2(10.0f, -2.0f) * S, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_LaserIds[8], m_Pos + vec2(-9.0f, 10.0f) * S, m_Pos + vec2(14.0f, 10.0f) * S, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
 }
 
 void CBlockSelector::OnPreviewUpdate(vec2 MousePos)  

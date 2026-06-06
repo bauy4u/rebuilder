@@ -6,9 +6,11 @@
 #include "builder_seat.h"
 #include "builder_signal.h"
 #include "builder_thruster.h"
+#include "character.h"
 #include "physical_block.h"
 
 #include <algorithm>
+#include <cmath>
 #include <engine/shared/config.h>
 #include <game/generated/protocol.h>
 #include <game/server/gamecontext.h>
@@ -63,13 +65,22 @@ static CPhysicalBlock *GetAnchorPhysicalBody(const SBuilderRopeAnchor &Anchor)
 	return nullptr;
 }
 
-CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB) :
+static CCharacter *GetAnchorCharacter(const SBuilderRopeAnchor &Anchor)
+{
+	if(Anchor.m_Type == ERopeAnchorType::PLAYER && Anchor.m_pCharacter && !Anchor.m_pCharacter->IsMarkedForDestroy() && Anchor.m_pCharacter->IsAlive())
+		return Anchor.m_pCharacter;
+	return nullptr;
+}
+
+CBuilderRope::CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB, int Mode) :
 	CEntity(pGameWorld, CGameWorld::ENTTYPE_PROJECTILE, vec2(0.0f, 0.0f), 0),
 	m_OwnerId(OwnerId),
 	m_AnchorA(AnchorA),
 	m_AnchorB(AnchorB),
 	m_OriginalLength(32.0f),
-	m_RestLength(32.0f)
+	m_RestLength(32.0f),
+	m_SpringStiffness(0.25f),
+	m_Mode(Mode == ROPETOOLMODE_SPRING ? ROPETOOLMODE_SPRING : ROPETOOLMODE_ROPE)
 {
 	vec2 PosA;
 	vec2 PosB;
@@ -157,6 +168,13 @@ bool CBuilderRope::GetAnchorWorldPos(const SBuilderRopeAnchor &Anchor, vec2 *pOu
 		*pOutPos = Anchor.m_pBlock->LocalAnchorToWorld(Anchor.m_LocalPos);
 		return true;
 	}
+	if(Anchor.m_Type == ERopeAnchorType::PLAYER)
+	{
+		if(!Anchor.m_pCharacter || Anchor.m_pCharacter->IsMarkedForDestroy() || !Anchor.m_pCharacter->IsAlive())
+			return false;
+		*pOutPos = Anchor.m_pCharacter->GetPos();
+		return true;
+	}
 	return false;
 }
 
@@ -219,9 +237,30 @@ void CBuilderRope::ApplyElasticForces(vec2 PosA, vec2 PosB)
 		return;
 
 	const float Stretch = Len - m_RestLength;
+	const vec2 Dir = Delta / Len;
+	if(IsSpring())
+	{
+		if(absolute(Stretch) < 1.0f)
+			return;
+		const float Stiffness = std::clamp(m_SpringStiffness, 0.0f, 1.0f);
+		const float PullFactor = IsRigidRod() ? 0.055f : (0.004f + Stiffness * 0.012f);
+		const float PullLimit = IsRigidRod() ? 14.0f : (1.2f + Stiffness * 2.8f);
+		const float Pull = std::clamp(Stretch * PullFactor, -PullLimit, PullLimit);
+		CPhysicalBlock *pBodyA = GetAnchorPhysicalBody(m_AnchorA);
+		CPhysicalBlock *pBodyB = GetAnchorPhysicalBody(m_AnchorB);
+		if(pBodyA && pBodyA == pBodyB)
+			return;
+		CCharacter *pCharA = GetAnchorCharacter(m_AnchorA);
+		CCharacter *pCharB = GetAnchorCharacter(m_AnchorB);
+		if(pCharA && pCharA == pCharB)
+			return;
+		ApplyAnchorForce(m_AnchorA, Dir * Pull);
+		ApplyAnchorForce(m_AnchorB, -Dir * Pull);
+		return;
+	}
+
 	if(Stretch <= 0.0f)
 		return;
-	const vec2 Dir = Delta / Len;
 	const float Pull = std::clamp(Stretch * 0.012f, 0.0f, 3.2f);
 	if(Stretch > maximum(320.0f, m_OriginalLength * 0.85f))
 	{
@@ -233,6 +272,10 @@ void CBuilderRope::ApplyElasticForces(vec2 PosA, vec2 PosB)
 	CPhysicalBlock *pBodyB = GetAnchorPhysicalBody(m_AnchorB);
 	if(pBodyA && pBodyA == pBodyB)
 		return;
+	CCharacter *pCharA = GetAnchorCharacter(m_AnchorA);
+	CCharacter *pCharB = GetAnchorCharacter(m_AnchorB);
+	if(pCharA && pCharA == pCharB)
+		return;
 
 	ApplyAnchorForce(m_AnchorA, Dir * Pull);
 	ApplyAnchorForce(m_AnchorB, -Dir * Pull);
@@ -240,13 +283,26 @@ void CBuilderRope::ApplyElasticForces(vec2 PosA, vec2 PosB)
 
 void CBuilderRope::SetRestLength(float Length)
 {
+	if(!std::isfinite(m_OriginalLength) || m_OriginalLength <= 0.0f)
+		m_OriginalLength = 32.0f;
+	if(!std::isfinite(Length))
+		Length = m_OriginalLength;
 	const float MaxLength = maximum(m_OriginalLength * 2.0f, 32.0f);
 	m_RestLength = std::clamp(Length, 4.0f, MaxLength);
 }
 
 void CBuilderRope::SetRestScale(float Scale)
 {
+	if(!std::isfinite(Scale))
+		Scale = 1.0f;
 	SetRestLength(m_OriginalLength * std::clamp(Scale, 0.02f, 2.0f));
+}
+
+void CBuilderRope::SetSpringStiffness(float Stiffness)
+{
+	if(!std::isfinite(Stiffness))
+		Stiffness = 0.25f;
+	m_SpringStiffness = std::clamp(Stiffness, 0.0f, 1.0f);
 }
 
 bool CBuilderRope::ApplyAnchorForce(const SBuilderRopeAnchor &Anchor, vec2 Force)
@@ -258,6 +314,11 @@ bool CBuilderRope::ApplyAnchorForce(const SBuilderRopeAnchor &Anchor, vec2 Force
 	}
 	if(Anchor.m_Type == ERopeAnchorType::WINCH && Anchor.m_pWinch && !Anchor.m_pWinch->IsMarkedForDestroy())
 		return Anchor.m_pWinch->ApplyRopeForce(Force);
+	if(Anchor.m_Type == ERopeAnchorType::PLAYER && Anchor.m_pCharacter && !Anchor.m_pCharacter->IsMarkedForDestroy() && Anchor.m_pCharacter->IsAlive())
+	{
+		Anchor.m_pCharacter->AddVelocity(Force);
+		return true;
+	}
 	return false;
 }
 
@@ -318,7 +379,7 @@ std::vector<vec2> CBuilderRope::BuildVisualPoints(vec2 PosA, vec2 PosB) const
 		return vPoints;
 
 	const float StretchRatio = m_RestLength > 1.0f ? std::clamp(Len / m_RestLength, 1.0f, 2.5f) : 2.5f;
-	const float Spacing = 32.0f * StretchRatio;
+	const float Spacing = (IsSpring() ? 18.0f : 32.0f) * StretchRatio;
 	const int MaxPoints = std::clamp(g_Config.m_SvBuilderRopeMaxVisualPoints, 8, 96);
 	const vec2 Delta = PosB - PosA;
 	const vec2 Dir = Delta / Len;
@@ -331,8 +392,10 @@ std::vector<vec2> CBuilderRope::BuildVisualPoints(vec2 PosA, vec2 PosB) const
 	{
 		const float t = PointCount == 1 ? 0.0f : (float)i / (float)(PointCount - 1);
 		vec2 Pos = PosA + Dir * (Len * t);
-		if(Slack > 0.0f)
+		if(Slack > 0.0f && !IsSpring())
 			Pos.y += sinf(t * pi) * Sag;
+		if(IsSpring() && i > 0 && i + 1 < PointCount)
+			Pos += vec2(-Dir.y, Dir.x) * (sinf(t * pi * (float)(PointCount - 1)) * 7.0f);
 		vPoints.push_back(Pos);
 	}
 	return vPoints;
@@ -415,7 +478,8 @@ void CBuilderRope::Snap(int SnappingClient)
 	std::vector<vec2> vPoints = BuildVisualPoints(PosA, PosB);
 	EnsurePointIds((int)vPoints.size());
 	CGameControllerBuilder *pController = dynamic_cast<CGameControllerBuilder *>(GameServer()->m_pController);
-	const int LaserType = pController ? pController->GetRopeLaserType(m_OwnerId) : LASERTYPE_FREEZE;
+	const int LaserType = IsSpring() ? LASERTYPE_SHOTGUN : (pController ? pController->GetRopeLaserType(m_OwnerId) : LASERTYPE_FREEZE);
+	const int Color = IsRigidRod() ? 0xFFFFFF : (IsSpring() ? 0xFFD166 : 0);
 	const int SnappingClientVersion = GameServer()->GetClientVersion(SnappingClient);
 	for(size_t i = 0; i < vPoints.size(); i++)
 	{
@@ -429,6 +493,6 @@ void CBuilderRope::Snap(int SnappingClient)
 			-1,
 			LaserType,
 			0,
-			0);
+			Color);
 	}
 }

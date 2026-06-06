@@ -21,6 +21,8 @@ class CPhysicalToolSelector : public CPreviewableEntity
 	void DrawThrusterIcon(int SnappingClient);
 	void DrawWheelIcon(int SnappingClient);
 	void DrawHingeIcon(int SnappingClient);
+	void DrawSliderIcon(int SnappingClient);
+	void DrawWeightIcon(int SnappingClient);
 	void DrawRotorIcon(int SnappingClient);
 
 public:

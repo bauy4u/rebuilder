@@ -42,6 +42,7 @@ public:
       
 private:  
 	void DrawRotatingArrow(int SnappingClient);
+	void DrawBlueprintIcon(int SnappingClient);
     void DrawRotatingCube(int SnappingClient);  
     
 };  

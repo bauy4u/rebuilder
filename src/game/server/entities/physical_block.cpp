@@ -1,20 +1,18 @@
 #include "physical_block.h"
 
+#include "builder_buoyancy_solver.h"
 #include "builder_block.h"
 #include "builder_hinge.h"
-#include "builder_seat.h"
-#include "builder_wheel.h"
+#include "builder_signal.h"
 #include "character.h"
 #include "flowing_freeze.h"
+#include "physical_block_utils.h"
 
 #include <algorithm>
-#include <box2d/box2d.h>
 #include <cstdint>
 #include <cmath>
 #include <engine/shared/config.h>
-#include <memory>
 #include <unordered_map>
-#include <unordered_set>
 #include <game/gamecore.h>
 #include <game/generated/protocol.h>
 #include <game/mapitems.h>
@@ -26,36 +24,6 @@ static float Cross(vec2 A, vec2 B);
 static vec2 RotateVector(vec2 Local, float Angle);
 static vec2 ClosestPointOnSegment(vec2 Point, vec2 A, vec2 B, float *pT = nullptr);
 static bool IntersectSegments(vec2 A, vec2 B, vec2 C, vec2 D, float *pT);
-static constexpr float PHYSICAL_BLOCK_FIXTURE_SKIN = 0.04f;
-
-static bool ShouldRunBuilderPhysicsTick(int Tick, int TickSpeed)
-{
-	const int Tps = std::clamp(g_Config.m_SvBuilderPhysicsTps, 1, maximum(TickSpeed, 1));
-	if(Tps >= TickSpeed)
-		return true;
-	const int PrevBucket = ((Tick - 1) * Tps) / TickSpeed;
-	const int CurBucket = (Tick * Tps) / TickSpeed;
-	return CurBucket != PrevBucket;
-}
-
-static float BuilderPhysicsStepScale(int TickSpeed)
-{
-	const int Tps = std::clamp(g_Config.m_SvBuilderPhysicsTps, 1, maximum(TickSpeed, 1));
-	return Tps >= TickSpeed ? 1.0f : minimum((float)TickSpeed / (float)Tps, 2.0f);
-}
-
-static bool IsFiniteVec(vec2 Value)
-{
-	return std::isfinite(Value.x) && std::isfinite(Value.y);
-}
-
-static vec2 ClampVectorLength(vec2 Value, float MaxLength)
-{
-	const float Len = length(Value);
-	if(!std::isfinite(Len) || Len <= MaxLength || Len <= 0.0001f)
-		return Value;
-	return Value * (MaxLength / Len);
-}
 
 CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, int BlockType) :
 	CPhysicalBlock(pGameWorld, Pos, OwnerId, BlockType, std::vector<vec2>{vec2(0.0f, 0.0f)})
@@ -78,7 +46,8 @@ CPhysicalBlock::CPhysicalBlock(CGameWorld *pGameWorld, vec2 Pos, int OwnerId, in
 	m_BlockedRight(false),
 	m_BlockedUp(false),
 	m_LastThrusterImpulseTick(-1),
-	m_ThrusterImpulsesThisTick(0)
+	m_ThrusterImpulsesThisTick(0),
+	m_MoveOwnerId(-1)
 {
 	InitializeShape(vLocalCells);
 	m_PrevPos = m_Pos;
@@ -106,6 +75,47 @@ void CPhysicalBlock::Reset()
 {
 	ClearAllHookAttachments(true);
 	m_MarkedForDestroy = true;
+}
+
+bool CPhysicalBlock::ContainsPoint(vec2 Pos) const
+{
+	if(IsMarkedForDestroy())
+		return false;
+	const vec2 Local = RotateVector(Pos - m_Pos, -m_Angle);
+	for(vec2 Cell : m_vLocalCells)
+	{
+		if(absolute(Local.x - Cell.x) <= 17.0f && absolute(Local.y - Cell.y) <= 17.0f)
+			return true;
+	}
+	return false;
+}
+
+void CPhysicalBlock::BeginBuilderMove(int ClientId)
+{
+	m_MoveOwnerId = ClientId;
+	m_Vel = vec2(0.0f, 0.0f);
+	m_AngularVel = 0.0f;
+	ClearAllHookAttachments(true);
+}
+
+void CPhysicalBlock::UpdateBuilderMove(vec2 Pos, float Angle)
+{
+	m_PrevPos = m_Pos;
+	m_PrevAngle = m_Angle;
+	m_Pos = Pos;
+	m_Angle = Angle;
+	m_Vel = vec2(0.0f, 0.0f);
+	m_AngularVel = 0.0f;
+}
+
+void CPhysicalBlock::EndBuilderMove(bool KeepPose)
+{
+	(void)KeepPose;
+	m_MoveOwnerId = -1;
+	m_Vel = vec2(0.0f, 0.0f);
+	m_AngularVel = 0.0f;
+	m_PrevPos = m_Pos;
+	m_PrevAngle = m_Angle;
 }
 
 bool CPhysicalBlock::BlocksFlowAtGrid(int gx, int gy) const
@@ -360,6 +370,163 @@ bool CPhysicalBlock::MapBlockedAt(vec2 Pos, float Angle)
 		}
 	}
 	return false;
+}
+
+bool CPhysicalBlock::CollidesWithMapOrBuilderAt(vec2 Pos, float Angle, int ClientId)
+{
+	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
+	if(!pController)
+		return true;
+
+	const float MapWidth = Collision() ? Collision()->GetWidth() * 32.0f : 0.0f;
+	const float MapHeight = Collision() ? Collision()->GetHeight() * 32.0f : 0.0f;
+	for(vec2 Cell : m_vLocalCells)
+	{
+		vec2 aCorners[4];
+		GetCorners(Pos + RotateLocal(Cell, Angle), Angle, vec2(26.0f, 26.0f), aCorners);
+		vec2 aSamples[9];
+		for(int i = 0; i < 4; i++)
+			aSamples[i] = aCorners[i];
+		for(int i = 0; i < 4; i++)
+			aSamples[4 + i] = (aCorners[i] + aCorners[(i + 1) % 4]) * 0.5f;
+		aSamples[8] = Pos + RotateLocal(Cell, Angle);
+
+		for(vec2 Sample : aSamples)
+		{
+			if(Sample.x < 0.0f || Sample.y < 0.0f || Sample.x >= MapWidth || Sample.y >= MapHeight)
+				return true;
+			if(Collision()->CheckPoint(Sample))
+				return true;
+
+			const int Gx = (int)floor(Sample.x / 32.0f);
+			const int Gy = (int)floor(Sample.y / 32.0f);
+			CBuilderBlock *pBlock = pController->GetBlockAtGrid(Gx, Gy);
+			if(pBlock && pBlock->IsPlaced() && !pBlock->IsMarkedForDestroy() && pBlock->HasCollision() &&
+				pController->IsBlockVisibleTo(pBlock->GetOwnerId(), ClientId))
+			{
+				CBuilderHinge *pHinge = pController->GetHingeAtGrid(Gx, Gy);
+				const bool HingeStaticAnchor = pHinge && !pHinge->IsMarkedForDestroy() && pHinge->HasStaticAnchor() &&
+					(pHinge->GetBaseBlock() == pBlock || pHinge->GetOverlayBlock() == pBlock);
+				if(!HingeStaticAnchor)
+					return true;
+			}
+			if(pController->GetFlowingFreezeAtGrid(Gx, Gy))
+				return true;
+		}
+	}
+
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP); pEnt; pEnt = pEnt->TypeNext())
+	{
+		CBuilderSignal *pSignal = dynamic_cast<CBuilderSignal *>(pEnt);
+		if(!pSignal || pSignal->IsMarkedForDestroy() || pSignal->GetAttachedPhysicalBlock() != this)
+			continue;
+
+		const vec2 SignalPos = Pos + RotateLocal(pSignal->GetLocalAnchor(), Angle);
+		vec2 aCorners[4];
+		GetCorners(SignalPos, Angle, vec2(26.0f, 26.0f), aCorners);
+		vec2 aSamples[9];
+		for(int i = 0; i < 4; i++)
+			aSamples[i] = aCorners[i];
+		for(int i = 0; i < 4; i++)
+			aSamples[4 + i] = (aCorners[i] + aCorners[(i + 1) % 4]) * 0.5f;
+		aSamples[8] = SignalPos;
+
+		for(vec2 Sample : aSamples)
+		{
+			if(Sample.x < 0.0f || Sample.y < 0.0f || Sample.x >= MapWidth || Sample.y >= MapHeight)
+				return true;
+			if(Collision()->CheckPoint(Sample))
+				return true;
+
+			const int Gx = (int)floor(Sample.x / 32.0f);
+			const int Gy = (int)floor(Sample.y / 32.0f);
+			CBuilderBlock *pBlock = pController->GetBlockAtGrid(Gx, Gy);
+			if(pBlock && pBlock->IsPlaced() && !pBlock->IsMarkedForDestroy() && pBlock->HasCollision() &&
+				pController->IsBlockVisibleTo(pBlock->GetOwnerId(), ClientId))
+			{
+				CBuilderHinge *pHinge = pController->GetHingeAtGrid(Gx, Gy);
+				const bool HingeStaticAnchor = pHinge && !pHinge->IsMarkedForDestroy() && pHinge->HasStaticAnchor() &&
+					(pHinge->GetBaseBlock() == pBlock || pHinge->GetOverlayBlock() == pBlock);
+				if(!HingeStaticAnchor)
+					return true;
+			}
+			if(pController->GetFlowingFreezeAtGrid(Gx, Gy))
+				return true;
+		}
+	}
+	return false;
+}
+
+bool CPhysicalBlock::CollidesWithPhysicalBlocksAt(vec2 Pos, float Angle)
+{
+	std::unordered_map<CPhysicalBlock *, std::vector<CBuilderSignal *>> SignalsByBlock;
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP); pEnt; pEnt = pEnt->TypeNext())
+	{
+		CBuilderSignal *pSignal = dynamic_cast<CBuilderSignal *>(pEnt);
+		CPhysicalBlock *pAttachedBlock = pSignal && !pSignal->IsMarkedForDestroy() ? pSignal->GetAttachedPhysicalBlock() : nullptr;
+		if(pAttachedBlock)
+			SignalsByBlock[pAttachedBlock].push_back(pSignal);
+	}
+	const std::vector<CBuilderSignal *> EmptySignals;
+	auto GetSignals = [&](CPhysicalBlock *pBlock) -> const std::vector<CBuilderSignal *> & {
+		auto It = SignalsByBlock.find(pBlock);
+		return It != SignalsByBlock.end() ? It->second : EmptySignals;
+	};
+
+	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
+		pEnt; pEnt = pEnt->TypeNext())
+	{
+		CPhysicalBlock *pOtherBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
+		if(!pOtherBlock || pOtherBlock == this || pOtherBlock->IsMarkedForDestroy())
+			continue;
+
+		const std::vector<CBuilderSignal *> &vSelfSignals = GetSignals(this);
+		const std::vector<CBuilderSignal *> &vOtherSignals = GetSignals(pOtherBlock);
+		for(vec2 SelfCell : m_vLocalCells)
+		{
+			const vec2 SelfPos = Pos + RotateLocal(SelfCell, Angle);
+			for(vec2 OtherCell : pOtherBlock->m_vLocalCells)
+			{
+				const vec2 OtherPos = pOtherBlock->m_Pos + pOtherBlock->RotateLocal(OtherCell);
+				if(TestSingleObb(SelfPos, vec2(26.0f, 26.0f), Angle, OtherPos, vec2(26.0f, 26.0f), pOtherBlock->m_Angle, nullptr, nullptr))
+					return true;
+			}
+			for(CBuilderSignal *pOtherSignal : vOtherSignals)
+			{
+				const vec2 OtherPos = pOtherBlock->m_Pos + pOtherBlock->RotateLocal(pOtherSignal->GetLocalAnchor());
+				if(TestSingleObb(SelfPos, vec2(26.0f, 26.0f), Angle, OtherPos, vec2(26.0f, 26.0f), pOtherBlock->m_Angle, nullptr, nullptr))
+					return true;
+			}
+		}
+		for(CBuilderSignal *pSelfSignal : vSelfSignals)
+		{
+			const vec2 SelfPos = Pos + RotateLocal(pSelfSignal->GetLocalAnchor(), Angle);
+			for(vec2 OtherCell : pOtherBlock->m_vLocalCells)
+			{
+				const vec2 OtherPos = pOtherBlock->m_Pos + pOtherBlock->RotateLocal(OtherCell);
+				if(TestSingleObb(SelfPos, vec2(26.0f, 26.0f), Angle, OtherPos, vec2(26.0f, 26.0f), pOtherBlock->m_Angle, nullptr, nullptr))
+					return true;
+			}
+			for(CBuilderSignal *pOtherSignal : vOtherSignals)
+			{
+				const vec2 OtherPos = pOtherBlock->m_Pos + pOtherBlock->RotateLocal(pOtherSignal->GetLocalAnchor());
+				if(TestSingleObb(SelfPos, vec2(26.0f, 26.0f), Angle, OtherPos, vec2(26.0f, 26.0f), pOtherBlock->m_Angle, nullptr, nullptr))
+					return true;
+			}
+		}
+	}
+	return false;
+}
+
+bool CPhysicalBlock::CanMoveTo(vec2 Pos, float Angle, int ClientId)
+{
+	if(IsMarkedForDestroy() || !IsFiniteVec(Pos) || !std::isfinite(Angle))
+		return false;
+	if(CollidesWithMapOrBuilderAt(Pos, Angle, ClientId))
+		return false;
+	if(CollidesWithPhysicalBlocksAt(Pos, Angle))
+		return false;
+	return true;
 }
 
 void CPhysicalBlock::MoveBody(bool *pGrounded)
@@ -689,12 +856,18 @@ void CPhysicalBlock::Tick()
 	m_PrevPos = m_Pos;
 	m_PrevAngle = m_Angle;
 
+	if(IsBeingMoved())
+	{
+		m_Vel = vec2(0.0f, 0.0f);
+		m_AngularVel = 0.0f;
+		return;
+	}
+
 	m_Vel.y += Tuning()->m_Gravity;
 	ApplyMapSpeedups();
 	ApplyBuilderSpeedups();
 	ApplyFlowingFreezeForces();
-	m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
-	m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
+	m_Vel = ClampBuilderPhysicalVelocity(m_Vel);
 	m_AngularVel *= 0.992f;
 	m_AngularVel = std::clamp(m_AngularVel, -0.25f, 0.25f);
 	m_Grounded = false;
@@ -708,6 +881,8 @@ void CPhysicalBlock::Tick()
 
 void CPhysicalBlock::TickDeferred()
 {
+	if(IsBeingMoved())
+		return;
 	if(!ShouldRunBuilderPhysicsTick(Server()->Tick(), Server()->TickSpeed()))
 		return;
 	ResolvePhysicalBlockCollisions();
@@ -727,7 +902,7 @@ void CPhysicalBlock::ResolvePhysicalBlockHooks()
 		pEnt; pEnt = pEnt->TypeNext())
 	{
 		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
-		if(!pBlock || pBlock->IsMarkedForDestroy() || !pBlock->IsHookable())
+		if(!pBlock || pBlock->IsMarkedForDestroy() || pBlock->IsBeingMoved() || !pBlock->IsHookable())
 			continue;
 		vHookBlocks.push_back(pBlock);
 	}
@@ -767,8 +942,7 @@ void CPhysicalBlock::ResolvePhysicalBlockHooks()
 		NewVel.x = SaturatedAdd(-DragSpeed, DragSpeed, OldVel.x, HookAccel * PullDir.x * 1.5f / MassScale);
 		NewVel.y = SaturatedAdd(-DragSpeed, DragSpeed, OldVel.y, HookAccel * PullDir.y * 1.5f / MassScale);
 		pBlock->ApplyImpulse(NewVel - OldVel, HookPos);
-		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
-		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
+		pBlock->m_Vel = ClampBuilderPhysicalVelocity(pBlock->m_Vel);
 		pBlock->m_AngularVel = std::clamp(pBlock->m_AngularVel, -0.25f, 0.25f);
 	};
 
@@ -926,24 +1100,35 @@ static void ProjectCorners(const vec2 *pCorners, vec2 Axis, float *pMin, float *
 
 bool CPhysicalBlock::TestSingleObb(vec2 SelfPos, vec2 SelfSize, float SelfAngle, vec2 OtherPos, vec2 OtherSize, float OtherAngle, vec2 *pNormal, float *pDepth) const
 {
+	if(!IsFiniteVec(SelfPos) || !IsFiniteVec(SelfSize) || !std::isfinite(SelfAngle) ||
+		!IsFiniteVec(OtherPos) || !IsFiniteVec(OtherSize) || !std::isfinite(OtherAngle) ||
+		SelfSize.x <= 0.0f || SelfSize.y <= 0.0f || OtherSize.x <= 0.0f || OtherSize.y <= 0.0f)
+	{
+		return false;
+	}
+
 	vec2 aSelfCorners[4];
 	vec2 aOtherCorners[4];
 	GetCorners(SelfPos, SelfAngle, SelfSize, aSelfCorners);
 	GetCorners(OtherPos, OtherAngle, OtherSize, aOtherCorners);
 
 	const vec2 aAxes[4] = {
-		normalize(aSelfCorners[1] - aSelfCorners[0]),
-		normalize(aSelfCorners[3] - aSelfCorners[0]),
-		normalize(aOtherCorners[1] - aOtherCorners[0]),
-		normalize(aOtherCorners[3] - aOtherCorners[0])};
+		vec2(cosf(SelfAngle), sinf(SelfAngle)),
+		vec2(-sinf(SelfAngle), cosf(SelfAngle)),
+		vec2(cosf(OtherAngle), sinf(OtherAngle)),
+		vec2(-sinf(OtherAngle), cosf(OtherAngle))};
 
 	float BestDepth = 1000000.0f;
 	vec2 BestNormal(0.0f, -1.0f);
 	for(const vec2 Axis : aAxes)
 	{
+		if(!IsFiniteVec(Axis) || length_squared(Axis) <= 0.000001f)
+			return false;
 		float SelfMin, SelfMax, OtherMin, OtherMax;
 		ProjectCorners(aSelfCorners, Axis, &SelfMin, &SelfMax);
 		ProjectCorners(aOtherCorners, Axis, &OtherMin, &OtherMax);
+		if(!std::isfinite(SelfMin) || !std::isfinite(SelfMax) || !std::isfinite(OtherMin) || !std::isfinite(OtherMax))
+			return false;
 		const float Overlap = minimum(SelfMax, OtherMax) - maximum(SelfMin, OtherMin);
 		if(Overlap <= 0.0f)
 			return false;
@@ -957,8 +1142,10 @@ bool CPhysicalBlock::TestSingleObb(vec2 SelfPos, vec2 SelfSize, float SelfAngle,
 	if(dot(SelfPos - OtherPos, BestNormal) < 0.0f)
 		BestNormal = -BestNormal;
 
-	*pNormal = BestNormal;
-	*pDepth = BestDepth;
+	if(pNormal)
+		*pNormal = BestNormal;
+	if(pDepth)
+		*pDepth = BestDepth;
 	return true;
 }
 
@@ -985,8 +1172,10 @@ bool CPhysicalBlock::TestObb(vec2 OtherPos, vec2 OtherSize, float OtherAngle, ve
 	}
 	if(!Hit)
 		return false;
-	*pNormal = BestNormal;
-	*pDepth = BestDepth;
+	if(pNormal)
+		*pNormal = BestNormal;
+	if(pDepth)
+		*pDepth = BestDepth;
 	if(pSelfHitPos)
 		*pSelfHitPos = BestSelfPos;
 	if(pOtherHitPos)
@@ -1120,11 +1309,6 @@ void CPhysicalBlock::ApplyFlowingFreezeForces()
 	if(!pController)
 		return;
 
-	vec2 FlowForce(0.0f, 0.0f);
-	float FlowSamples = 0.0f;
-	float SubmergedCells = 0.0f;
-	float SupportCells = 0.0f;
-	std::vector<uint64_t> vHandledFlowCells;
 	auto WaterAt = [&](int Gx, int Gy, vec2 *pFlowDir, float *pFill) {
 		CFlowingFreeze *pFreeze = pController->GetFlowingFreezeAtGrid(Gx, Gy);
 		if(pFreeze && pController->IsBlockVisibleTo(pFreeze->GetOwnerId(), m_OwnerId))
@@ -1161,54 +1345,83 @@ void CPhysicalBlock::ApplyFlowingFreezeForces()
 		}
 		return false;
 	};
-	auto SampleFlowCell = [&](int Gx, int Gy, float Weight) {
-		if(Weight <= 0.0f)
-			return;
-		const uint64_t Key = CGameControllerBuilder::GridKey(Gx, Gy);
-		if(std::find(vHandledFlowCells.begin(), vHandledFlowCells.end(), Key) != vHandledFlowCells.end())
-			return;
-		vHandledFlowCells.push_back(Key);
-
+	auto SampleWaterOverlap = [&](int Gx, int Gy, vec2 WorldCell, vec2 *pFlowDir = nullptr) {
+		float Fill = 0.0f;
 		vec2 Dir(0.0f, 0.0f);
-		float Fill = 1.0f;
-		if(!WaterAt(Gx, Gy, &Dir, &Fill))
-			return;
-		FlowForce += Dir * (0.18f + 0.18f * Fill) * Weight;
-		FlowSamples += Weight;
+		if(WaterAt(Gx, Gy, &Dir, &Fill) && Fill > 0.0f)
+		{
+			if(pFlowDir)
+				*pFlowDir = Dir;
+			const float ClampedFill = std::clamp(Fill, 0.0f, 1.0f);
+			const float VerticalHalf = 16.0f * (absolute(std::cos(m_Angle)) + absolute(std::sin(m_Angle)));
+			const float SampleTop = WorldCell.y - VerticalHalf;
+			const float SampleBottom = WorldCell.y + VerticalHalf;
+			const float TileTop = (float)Gy * 32.0f;
+			const float TileBottom = TileTop + 32.0f;
+			const float WaterTop = TileBottom - 32.0f * ClampedFill;
+			const float Overlap = minimum(SampleBottom, TileBottom) - maximum(SampleTop, WaterTop);
+			return std::clamp(Overlap / maximum(VerticalHalf * 2.0f, 1.0f), 0.0f, 1.0f);
+		}
+		if(pFlowDir)
+			*pFlowDir = vec2(0.0f, 0.0f);
+		return 0.0f;
 	};
 
-	for(vec2 Cell : m_vLocalCells)
+	const int LocalCellCount = (int)m_vLocalCells.size();
+	const int MaxBuoyancySamples = std::clamp(g_Config.m_SvBuilderBuoyancySamples, 8, 192);
+	const int SampleStride = maximum(1, (LocalCellCount + MaxBuoyancySamples - 1) / MaxBuoyancySamples);
+	std::vector<SBuilderBuoyancyProbe> vProbes;
+	vProbes.reserve(minimum(LocalCellCount, MaxBuoyancySamples));
+	for(int CellIndex = 0; CellIndex < LocalCellCount; CellIndex += SampleStride)
 	{
+		SBuilderBuoyancyProbe Probe;
+		Probe.m_Weight = (float)minimum(SampleStride, LocalCellCount - CellIndex);
+		const vec2 Cell = m_vLocalCells[CellIndex];
+		Probe.m_Local = Cell;
 		const vec2 WorldCell = m_Pos + RotateLocal(Cell);
 		const int Gx = (int)floor(WorldCell.x / 32.0f);
 		const int Gy = (int)floor(WorldCell.y / 32.0f);
 
-		if(WaterAt(Gx, Gy, nullptr, nullptr))
-			SubmergedCells += 1.0f;
-		if(WaterAt(Gx, Gy + 1, nullptr, nullptr))
-			SupportCells += 1.0f;
-
-		SampleFlowCell(Gx, Gy, 1.0f);
-		SampleFlowCell(Gx, Gy + 1, 0.85f);
-		SampleFlowCell(Gx - 1, Gy, 0.35f);
-		SampleFlowCell(Gx + 1, Gy, 0.35f);
+		vec2 CellFlow(0.0f, 0.0f);
+		vec2 BelowFlow(0.0f, 0.0f);
+		Probe.m_CellFill = SampleWaterOverlap(Gx, Gy, WorldCell, &CellFlow);
+		Probe.m_BelowFill = SampleWaterOverlap(Gx, Gy + 1, WorldCell, &BelowFlow);
+		if(Probe.m_CellFill > 0.0f)
+		{
+			Probe.m_FlowDir = CellFlow;
+			Probe.m_FlowFill = Probe.m_CellFill;
+			Probe.m_FlowWeight = Probe.m_Weight;
+		}
+		else if(Probe.m_BelowFill > 0.0f)
+		{
+			Probe.m_FlowDir = BelowFlow;
+			Probe.m_FlowFill = Probe.m_BelowFill;
+			Probe.m_FlowWeight = Probe.m_Weight * 0.7f;
+		}
+		if(Probe.m_CellFill > 0.0f || Probe.m_BelowFill > 0.0f || Probe.m_FlowWeight > 0.0f)
+			vProbes.push_back(Probe);
 	}
 
-	if(SubmergedCells <= 0.0f && SupportCells <= 0.0f && FlowSamples <= 0.0f)
+	if(vProbes.empty())
 		return;
 
-	const float CellCount = maximum((float)m_vLocalCells.size(), 1.0f);
-	const float SupportTarget = std::clamp(std::sqrt(CellCount), 1.0f, 4.0f);
-	const float SupportCoverage = std::clamp(SupportCells / SupportTarget, 0.0f, 1.0f);
-	const float SubmergedCoverage = std::clamp(SubmergedCells / CellCount, 0.0f, 1.0f);
-	const float Coverage = maximum(SupportCoverage, SubmergedCoverage);
-	if(FlowSamples > 0.0f)
-		m_Vel += FlowForce / FlowSamples;
-	m_Vel.y -= Tuning()->m_Gravity * (1.65f * SupportCoverage + 0.45f * SubmergedCoverage);
-	const float Drag = std::clamp(1.0f - 0.08f * Coverage, 0.84f, 1.0f);
-	m_Vel.x *= Drag;
-	m_Vel.y *= std::clamp(1.0f - 0.035f * Coverage, 0.90f, 1.0f);
-	m_AngularVel *= std::clamp(1.0f - 0.07f * Coverage, 0.86f, 1.0f);
+	SBuilderBuoyancyState State;
+	State.m_Vel = m_Vel;
+	State.m_Angle = m_Angle;
+	State.m_AngularVel = m_AngularVel;
+
+	SBuilderBuoyancyConfig Config;
+	Config.m_Gravity = Tuning()->m_Gravity;
+	Config.m_LiftScale = (float)g_Config.m_SvBuilderBuoyancyLift / 100.0f;
+	Config.m_DragScale = (float)g_Config.m_SvBuilderBuoyancyDrag / 100.0f;
+	Config.m_LevelStrength = (float)g_Config.m_SvBuilderBuoyancyLevel / 100.0f;
+	Config.m_MaxRiseSpeed = std::clamp((float)g_Config.m_SvBuilderPhysicsMaxUpSpeed * 0.14f, 1.5f, 6.0f);
+
+	const SBuilderBuoyancyResult Result = CBuilderBuoyancySolver::Solve(State, vProbes, Config);
+	if(!Result.m_Active)
+		return;
+	m_Vel = ClampBuilderPhysicalVelocity(Result.m_Vel);
+	m_AngularVel = Result.m_AngularVel;
 }
 
 vec2 CPhysicalBlock::VelocityAt(vec2 Point) const
@@ -1316,8 +1529,7 @@ bool CPhysicalBlock::ResolveObb(vec2 OtherPos, vec2 OtherSize, float OtherAngle,
 			m_AngularVel *= 0.55f;
 			StabilizeRotation(0.08f);
 		}
-		m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
-		m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
+		m_Vel = ClampBuilderPhysicalVelocity(m_Vel);
 		m_AngularVel = std::clamp(m_AngularVel, -0.25f, 0.25f);
 		UpdateMapContacts();
 		return true;
@@ -1359,13 +1571,11 @@ bool CPhysicalBlock::ResolveObb(vec2 OtherPos, vec2 OtherSize, float OtherAngle,
 			pOtherBlock->ApplyImpulse(-Normal * ImpulseAmount, ContactPoint);
 	}
 
-	m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
-	m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
+	m_Vel = ClampBuilderPhysicalVelocity(m_Vel);
 	m_AngularVel = std::clamp(m_AngularVel, -0.25f, 0.25f);
 	if(MovableOther)
 	{
-		pOtherBlock->m_Vel.x = std::clamp(pOtherBlock->m_Vel.x, -64.0f, 64.0f);
-		pOtherBlock->m_Vel.y = std::clamp(pOtherBlock->m_Vel.y, -64.0f, 64.0f);
+		pOtherBlock->m_Vel = ClampBuilderPhysicalVelocity(pOtherBlock->m_Vel);
 		pOtherBlock->m_AngularVel = std::clamp(pOtherBlock->m_AngularVel, -0.25f, 0.25f);
 		pOtherBlock->UpdateMapContacts();
 	}
@@ -1400,1038 +1610,6 @@ void CPhysicalBlock::ResolveStaticBuilderCollisions()
 				continue;
 			ResolveObb(pBlock->GetPos(), vec2(32.0f, 32.0f), 0.0f, vec2(0, 0), 0.0f, nullptr);
 		}
-	}
-}
-
-void CPhysicalBlock::ResolvePhysicalBlockCollisions()
-{
-	static int s_LastBox2DSolveTick = -1;
-	if(s_LastBox2DSolveTick == Server()->Tick())
-		return;
-	if(!ShouldRunBuilderPhysicsTick(Server()->Tick(), Server()->TickSpeed()))
-		return;
-	s_LastBox2DSolveTick = Server()->Tick();
-
-	struct SBlockBody
-	{
-		CPhysicalBlock *m_pBlock;
-		b2Body *m_pBody;
-		bool m_HasStaticSupportContact;
-		bool m_HasStaticSideContact;
-		vec2 m_StartPos;
-		float m_StartAngle;
-	};
-	struct SCharacterBody
-	{
-		CCharacter *m_pChar;
-		b2Body *m_pBody;
-		bool m_HasBlockContact;
-		bool m_SupportedByBlock;
-		vec2 m_BlockNormal;
-	};
-	struct SStaticRunKey
-	{
-		int m_RunStart;
-		int m_RunEnd;
-		int m_Gy;
-
-		bool operator==(const SStaticRunKey &Other) const
-		{
-			return m_RunStart == Other.m_RunStart && m_RunEnd == Other.m_RunEnd && m_Gy == Other.m_Gy;
-		}
-	};
-	struct SStaticRunKeyHash
-	{
-		std::size_t operator()(const SStaticRunKey &Key) const
-		{
-			uint64_t Hash = (uint32_t)Key.m_RunStart;
-			Hash = (Hash * 1099511628211ULL) ^ (uint32_t)Key.m_RunEnd;
-			Hash = (Hash * 1099511628211ULL) ^ (uint32_t)Key.m_Gy;
-			return (std::size_t)Hash;
-		}
-	};
-	struct SStaticBodyCacheEntry
-	{
-		b2Body *m_pBody;
-		int m_LastUsedTick;
-	};
-	struct SHingeJointCacheEntry
-	{
-		b2RevoluteJoint *m_pJoint;
-		b2Body *m_pProxyBody;
-		CPhysicalBlock *m_pBlockA;
-		CPhysicalBlock *m_pBlockB;
-		CPhysicalBlock *m_pBaseBlock;
-		CPhysicalBlock *m_pDrivenBlock;
-		bool m_StaticAnchor;
-		bool m_Controlled;
-		bool m_UsesProxy;
-	};
-	struct SNoCollideBlockPair
-	{
-		uintptr_t m_A;
-		uintptr_t m_B;
-
-		bool operator==(const SNoCollideBlockPair &Other) const
-		{
-			return m_A == Other.m_A && m_B == Other.m_B;
-		}
-	};
-	struct SNoCollideBlockPairHash
-	{
-		std::size_t operator()(const SNoCollideBlockPair &Pair) const
-		{
-			return (std::size_t)(Pair.m_A ^ (Pair.m_B * 1099511628211ULL));
-		}
-	};
-	auto MakeNoCollidePair = [](CPhysicalBlock *pA, CPhysicalBlock *pB) {
-		uintptr_t A = reinterpret_cast<uintptr_t>(pA);
-		uintptr_t B = reinterpret_cast<uintptr_t>(pB);
-		if(A > B)
-			std::swap(A, B);
-		return SNoCollideBlockPair{A, B};
-	};
-	struct SBuilderContactFilter : public b2ContactFilter
-	{
-		std::unordered_set<SNoCollideBlockPair, SNoCollideBlockPairHash> m_NoCollideBlockPairs;
-
-		bool ShouldCollide(b2Fixture *pFixtureA, b2Fixture *pFixtureB) override
-		{
-			b2Body *pBodyA = pFixtureA->GetBody();
-			b2Body *pBodyB = pFixtureB->GetBody();
-			CPhysicalBlock *pBlockA = pBodyA ? reinterpret_cast<CPhysicalBlock *>(pBodyA->GetUserData().pointer) : nullptr;
-			CPhysicalBlock *pBlockB = pBodyB ? reinterpret_cast<CPhysicalBlock *>(pBodyB->GetUserData().pointer) : nullptr;
-			if(pBlockA && pBlockB && pBlockA != pBlockB)
-			{
-				uintptr_t A = reinterpret_cast<uintptr_t>(pBlockA);
-				uintptr_t B = reinterpret_cast<uintptr_t>(pBlockB);
-				if(A > B)
-					std::swap(A, B);
-				if(m_NoCollideBlockPairs.find(SNoCollideBlockPair{A, B}) != m_NoCollideBlockPairs.end())
-					return false;
-			}
-
-			const b2Filter &FilterA = pFixtureA->GetFilterData();
-			const b2Filter &FilterB = pFixtureB->GetFilterData();
-			if(FilterA.groupIndex == FilterB.groupIndex && FilterA.groupIndex != 0)
-				return FilterA.groupIndex > 0;
-			return (FilterA.maskBits & FilterB.categoryBits) != 0 && (FilterA.categoryBits & FilterB.maskBits) != 0;
-		}
-	};
-	struct SPersistentBox2DState
-	{
-		std::unique_ptr<b2World> m_pWorld;
-		CCollision *m_pCollision = nullptr;
-		b2Body *m_pGroundBody = nullptr;
-		std::unordered_map<CPhysicalBlock *, b2Body *> m_BlockBodies;
-		std::unordered_map<SStaticRunKey, SStaticBodyCacheEntry, SStaticRunKeyHash> m_MapStaticBodiesByRun;
-		std::unordered_map<SStaticRunKey, SStaticBodyCacheEntry, SStaticRunKeyHash> m_BuilderStaticBodiesByRun;
-		std::unordered_map<CBuilderHinge *, SHingeJointCacheEntry> m_HingeJoints;
-	};
-
-	std::vector<SBlockBody> vBodies;
-	vBodies.reserve(64);
-	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_FLAG);
-		pEnt; pEnt = pEnt->TypeNext())
-	{
-		CPhysicalBlock *pBlock = dynamic_cast<CPhysicalBlock *>(pEnt);
-		if(!pBlock || pBlock->IsMarkedForDestroy())
-			continue;
-		if(!IsFiniteVec(pBlock->m_Pos) || !IsFiniteVec(pBlock->m_Vel) || !std::isfinite(pBlock->m_Angle) || !std::isfinite(pBlock->m_AngularVel))
-		{
-			pBlock->Reset();
-			continue;
-		}
-		vBodies.push_back({pBlock, nullptr, false, false, pBlock->m_Pos, pBlock->m_Angle});
-	}
-
-	static constexpr float PhysScale = 32.0f;
-	static constexpr float InvPhysScale = 1.0f / PhysScale;
-	static constexpr uint16_t Box2DCategoryBlockSolver = 0x0001;
-	static constexpr uint16_t Box2DCategoryStatic = 0x0002;
-	static constexpr uint16_t Box2DCategoryCharacter = 0x0004;
-	static constexpr uint16_t Box2DCategoryBlockCharacter = 0x0008;
-	static constexpr uint16_t Box2DCategoryWheel = 0x0010;
-	static SPersistentBox2DState s_Box2D;
-	static SBuilderContactFilter s_BuilderContactFilter;
-
-	if(vBodies.empty())
-	{
-		if(s_Box2D.m_pWorld)
-		{
-			for(auto &Entry : s_Box2D.m_HingeJoints)
-			{
-				s_Box2D.m_pWorld->DestroyJoint(Entry.second.m_pJoint);
-				if(Entry.second.m_pProxyBody)
-					s_Box2D.m_pWorld->DestroyBody(Entry.second.m_pProxyBody);
-			}
-			s_Box2D.m_HingeJoints.clear();
-			for(auto &Entry : s_Box2D.m_BlockBodies)
-				s_Box2D.m_pWorld->DestroyBody(Entry.second);
-			s_Box2D.m_BlockBodies.clear();
-			for(auto &Entry : s_Box2D.m_BuilderStaticBodiesByRun)
-				s_Box2D.m_pWorld->DestroyBody(Entry.second.m_pBody);
-			s_Box2D.m_BuilderStaticBodiesByRun.clear();
-			if(s_Box2D.m_pGroundBody)
-			{
-				s_Box2D.m_pWorld->DestroyBody(s_Box2D.m_pGroundBody);
-				s_Box2D.m_pGroundBody = nullptr;
-			}
-		}
-		return;
-	}
-
-	const bool ResetWorld = !s_Box2D.m_pWorld || s_Box2D.m_pCollision != Collision();
-	if(ResetWorld)
-	{
-		s_Box2D = SPersistentBox2DState{};
-		s_Box2D.m_pWorld = std::make_unique<b2World>(b2Vec2(0.0f, 0.0f));
-		s_Box2D.m_pWorld->SetContactFilter(&s_BuilderContactFilter);
-		s_Box2D.m_pWorld->SetAllowSleeping(false);
-		s_Box2D.m_pWorld->SetWarmStarting(true);
-		s_Box2D.m_pWorld->SetContinuousPhysics(true);
-		s_Box2D.m_pCollision = Collision();
-		b2BodyDef GroundBodyDef;
-		s_Box2D.m_pGroundBody = s_Box2D.m_pWorld->CreateBody(&GroundBodyDef);
-	}
-
-	b2World &World = *s_Box2D.m_pWorld;
-	World.SetContactFilter(&s_BuilderContactFilter);
-	s_BuilderContactFilter.m_NoCollideBlockPairs.clear();
-
-	auto CreateStaticRunBody = [&](int RunStart, int RunEnd, int Gy) {
-		const float RunWidth = (float)(RunEnd - RunStart + 1);
-		const float CenterX = ((float)(RunStart + RunEnd) * 16.0f + 16.0f) * InvPhysScale;
-		const float CenterY = ((float)Gy * 32.0f + 16.0f) * InvPhysScale;
-
-		b2BodyDef BodyDef;
-		BodyDef.type = b2_staticBody;
-		BodyDef.position.Set(CenterX, CenterY);
-		b2Body *pBody = World.CreateBody(&BodyDef);
-
-		b2PolygonShape Shape;
-		const float HalfWidth = RunWidth * 0.5f;
-		const float HalfHeight = 0.5f;
-		const float Bevel = minimum(0.10f, minimum(HalfWidth, HalfHeight) * 0.35f);
-		if(HalfWidth > Bevel + 0.01f && HalfHeight > Bevel + 0.01f)
-		{
-			b2Vec2 aVerts[8] = {
-				b2Vec2(-HalfWidth + Bevel, -HalfHeight),
-				b2Vec2(HalfWidth - Bevel, -HalfHeight),
-				b2Vec2(HalfWidth, -HalfHeight + Bevel),
-				b2Vec2(HalfWidth, HalfHeight - Bevel),
-				b2Vec2(HalfWidth - Bevel, HalfHeight),
-				b2Vec2(-HalfWidth + Bevel, HalfHeight),
-				b2Vec2(-HalfWidth, HalfHeight - Bevel),
-				b2Vec2(-HalfWidth, -HalfHeight + Bevel)};
-			Shape.Set(aVerts, 8);
-		}
-		else
-		{
-			Shape.SetAsBox(HalfWidth, HalfHeight);
-		}
-		b2FixtureDef FixtureDef;
-		FixtureDef.shape = &Shape;
-		FixtureDef.friction = 0.58f;
-		FixtureDef.restitution = 0.0f;
-		FixtureDef.filter.categoryBits = Box2DCategoryStatic;
-		FixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryWheel | Box2DCategoryCharacter;
-		pBody->CreateFixture(&FixtureDef);
-		return pBody;
-	};
-
-	auto EnsureMapStaticBodies = [&](int MinGx, int MaxGx, int MinGy, int MaxGy) {
-		if(!Collision() || Collision()->GetWidth() <= 0 || Collision()->GetHeight() <= 0)
-			return;
-
-		const int MapMinGx = std::clamp(MinGx, 0, Collision()->GetWidth() - 1);
-		const int MapMaxGx = std::clamp(MaxGx, 0, Collision()->GetWidth() - 1);
-		const int MapMinGy = std::clamp(MinGy, 0, Collision()->GetHeight() - 1);
-		const int MapMaxGy = std::clamp(MaxGy, 0, Collision()->GetHeight() - 1);
-		for(int Gy = MapMinGy; Gy <= MapMaxGy; Gy++)
-		{
-			for(int Gx = MapMinGx; Gx <= MapMaxGx;)
-			{
-				if(!Collision()->IsSolid(Gx * 32 + 16, Gy * 32 + 16))
-				{
-					Gx++;
-					continue;
-				}
-
-				int RunStart = Gx;
-				while(RunStart > 0 && Collision()->IsSolid((RunStart - 1) * 32 + 16, Gy * 32 + 16))
-					RunStart--;
-				int RunEnd = Gx;
-				while(RunEnd + 1 < Collision()->GetWidth() && Collision()->IsSolid((RunEnd + 1) * 32 + 16, Gy * 32 + 16))
-					RunEnd++;
-
-				const SStaticRunKey Key = {RunStart, RunEnd, Gy};
-				auto It = s_Box2D.m_MapStaticBodiesByRun.find(Key);
-				if(It == s_Box2D.m_MapStaticBodiesByRun.end())
-					s_Box2D.m_MapStaticBodiesByRun.emplace(Key, SStaticBodyCacheEntry{CreateStaticRunBody(RunStart, RunEnd, Gy), Server()->Tick()});
-				else
-					It->second.m_LastUsedTick = Server()->Tick();
-				Gx = RunEnd + 1;
-			}
-		}
-	};
-
-	auto PruneUnusedMapStaticBodies = [&]() {
-		const int KeepTicks = Server()->TickSpeed() * 10;
-		for(auto It = s_Box2D.m_MapStaticBodiesByRun.begin(); It != s_Box2D.m_MapStaticBodiesByRun.end();)
-		{
-			if(Server()->Tick() - It->second.m_LastUsedTick <= KeepTicks)
-			{
-				++It;
-				continue;
-			}
-			World.DestroyBody(It->second.m_pBody);
-			It = s_Box2D.m_MapStaticBodiesByRun.erase(It);
-		}
-	};
-
-	auto CreatePhysicalBlockBody = [&](CPhysicalBlock *pBlock) {
-		b2BodyDef BodyDef;
-		BodyDef.type = b2_dynamicBody;
-		BodyDef.position.Set(pBlock->m_Pos.x * InvPhysScale, pBlock->m_Pos.y * InvPhysScale);
-		BodyDef.angle = pBlock->m_Angle;
-		BodyDef.linearVelocity.Set(pBlock->m_Vel.x * InvPhysScale, pBlock->m_Vel.y * InvPhysScale);
-		BodyDef.angularVelocity = pBlock->m_AngularVel;
-		BodyDef.linearDamping = 0.01f;
-		BodyDef.angularDamping = 0.08f;
-		BodyDef.bullet = true;
-		BodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pBlock);
-		b2Body *pBody = World.CreateBody(&BodyDef);
-
-		std::vector<vec2> vFixtureCells = pBlock->m_vLocalCells;
-		std::sort(vFixtureCells.begin(), vFixtureCells.end(), [](const vec2 &A, const vec2 &B) {
-			if(absolute(A.y - B.y) > 0.1f)
-				return A.y < B.y;
-			return A.x < B.x;
-		});
-
-		for(size_t i = 0; i < vFixtureCells.size();)
-		{
-			const float RowY = vFixtureCells[i].y;
-			size_t RowEnd = i + 1;
-			while(RowEnd < vFixtureCells.size() && absolute(vFixtureCells[RowEnd].y - RowY) <= 0.1f)
-				RowEnd++;
-
-			for(size_t RunStart = i; RunStart < RowEnd;)
-			{
-				size_t RunEnd = RunStart;
-				while(RunEnd + 1 < RowEnd && absolute(vFixtureCells[RunEnd + 1].x - vFixtureCells[RunEnd].x - 32.0f) <= 0.1f)
-					RunEnd++;
-
-				const float StartX = vFixtureCells[RunStart].x;
-				const float EndX = vFixtureCells[RunEnd].x;
-				const float Width = (EndX - StartX + 32.0f) * InvPhysScale;
-				const float CenterX = (StartX + EndX) * 0.5f * InvPhysScale;
-				const float CenterY = RowY * InvPhysScale;
-
-				b2PolygonShape Shape;
-				const float HalfWidth = maximum(Width * 0.5f - PHYSICAL_BLOCK_FIXTURE_SKIN, 0.05f);
-				const float HalfHeight = maximum(0.5f - PHYSICAL_BLOCK_FIXTURE_SKIN, 0.05f);
-				const float Bevel = minimum(0.05f, minimum(HalfWidth, HalfHeight) * 0.25f);
-				if(HalfWidth > Bevel + 0.01f && HalfHeight > Bevel + 0.01f)
-				{
-					b2Vec2 aVerts[8] = {
-						b2Vec2(CenterX - HalfWidth + Bevel, CenterY - HalfHeight),
-						b2Vec2(CenterX + HalfWidth - Bevel, CenterY - HalfHeight),
-						b2Vec2(CenterX + HalfWidth, CenterY - HalfHeight + Bevel),
-						b2Vec2(CenterX + HalfWidth, CenterY + HalfHeight - Bevel),
-						b2Vec2(CenterX + HalfWidth - Bevel, CenterY + HalfHeight),
-						b2Vec2(CenterX - HalfWidth + Bevel, CenterY + HalfHeight),
-						b2Vec2(CenterX - HalfWidth, CenterY + HalfHeight - Bevel),
-						b2Vec2(CenterX - HalfWidth, CenterY - HalfHeight + Bevel)};
-					Shape.Set(aVerts, 8);
-				}
-				else
-				{
-					Shape.SetAsBox(HalfWidth, HalfHeight, b2Vec2(CenterX, CenterY), 0.0f);
-				}
-
-				b2FixtureDef FixtureDef;
-				FixtureDef.shape = &Shape;
-				FixtureDef.density = pBlock->GetPhysicsDensity();
-				FixtureDef.friction = 0.52f;
-				FixtureDef.restitution = 0.0f;
-				FixtureDef.filter.categoryBits = Box2DCategoryBlockSolver;
-				FixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryStatic | Box2DCategoryWheel;
-				pBody->CreateFixture(&FixtureDef);
-
-				b2PolygonShape CharacterShape;
-				const float CharacterHalfWidth = maximum(Width * 0.5f - 0.01f, 0.05f);
-				const float CharacterHalfHeight = 0.49f;
-				CharacterShape.SetAsBox(CharacterHalfWidth, CharacterHalfHeight, b2Vec2(CenterX, CenterY), 0.0f);
-
-				b2FixtureDef CharacterFixtureDef;
-				CharacterFixtureDef.shape = &CharacterShape;
-				CharacterFixtureDef.density = 0.0f;
-				CharacterFixtureDef.friction = 0.03f;
-				CharacterFixtureDef.restitution = 0.0f;
-				CharacterFixtureDef.filter.categoryBits = Box2DCategoryBlockCharacter;
-				CharacterFixtureDef.filter.maskBits = Box2DCategoryCharacter;
-				pBody->CreateFixture(&CharacterFixtureDef);
-
-				RunStart = RunEnd + 1;
-			}
-
-			i = RowEnd;
-		}
-
-		for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
-			pEnt; pEnt = pEnt->TypeNext())
-		{
-			CBuilderSeat *pSeat = dynamic_cast<CBuilderSeat *>(pEnt);
-			if(!pSeat || pSeat->IsMarkedForDestroy() || !pSeat->IsPlaced() || pSeat->GetAttachedPhysicalBlock() != pBlock)
-				continue;
-
-			const vec2 SeatLocal = pSeat->GetLocalAnchor();
-			b2PolygonShape SeatShape;
-			SeatShape.SetAsBox(0.46f, 0.46f, b2Vec2(SeatLocal.x * InvPhysScale, SeatLocal.y * InvPhysScale), 0.0f);
-
-			b2FixtureDef SeatFixtureDef;
-			SeatFixtureDef.shape = &SeatShape;
-			SeatFixtureDef.density = pBlock->GetPhysicsDensity() * 0.35f;
-			SeatFixtureDef.friction = 0.45f;
-			SeatFixtureDef.restitution = 0.0f;
-			SeatFixtureDef.filter.categoryBits = Box2DCategoryBlockSolver;
-			SeatFixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryStatic | Box2DCategoryWheel;
-			pBody->CreateFixture(&SeatFixtureDef);
-		}
-
-		for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
-			pEnt; pEnt = pEnt->TypeNext())
-		{
-			CBuilderWheel *pWheel = dynamic_cast<CBuilderWheel *>(pEnt);
-			if(!pWheel || pWheel->IsMarkedForDestroy() || !pWheel->IsPlaced() || pWheel->GetAttachedPhysicalBlock() != pBlock)
-				continue;
-
-			const vec2 WheelLocal = pWheel->GetLocalAnchor();
-			b2CircleShape WheelShape;
-			WheelShape.m_p.Set(WheelLocal.x * InvPhysScale, WheelLocal.y * InvPhysScale);
-			WheelShape.m_radius = pWheel->GetWheelRadius() * InvPhysScale;
-
-			b2FixtureDef WheelFixtureDef;
-			WheelFixtureDef.shape = &WheelShape;
-			WheelFixtureDef.density = pBlock->GetPhysicsDensity() * 0.45f;
-			WheelFixtureDef.friction = 0.08f;
-			WheelFixtureDef.restitution = 0.0f;
-			WheelFixtureDef.filter.categoryBits = Box2DCategoryBlockSolver;
-			WheelFixtureDef.filter.maskBits = Box2DCategoryBlockSolver | Box2DCategoryStatic;
-			pBody->CreateFixture(&WheelFixtureDef);
-
-			b2FixtureDef WheelCharacterFixtureDef;
-			WheelCharacterFixtureDef.shape = &WheelShape;
-			WheelCharacterFixtureDef.density = 0.0f;
-			WheelCharacterFixtureDef.friction = 0.03f;
-			WheelCharacterFixtureDef.restitution = 0.0f;
-			WheelCharacterFixtureDef.filter.categoryBits = Box2DCategoryBlockCharacter;
-			WheelCharacterFixtureDef.filter.maskBits = Box2DCategoryCharacter;
-			pBody->CreateFixture(&WheelCharacterFixtureDef);
-		}
-
-		return pBody;
-	};
-
-	std::unordered_set<CPhysicalBlock *> ActiveBlocks;
-	ActiveBlocks.reserve(vBodies.size());
-	for(const SBlockBody &BodyData : vBodies)
-		ActiveBlocks.insert(BodyData.m_pBlock);
-
-	for(auto It = s_Box2D.m_HingeJoints.begin(); It != s_Box2D.m_HingeJoints.end();)
-	{
-		CBuilderHinge *pHinge = It->first;
-		CPhysicalBlock *pBlockA = pHinge && !pHinge->IsMarkedForDestroy() ? pHinge->GetBlockA() : nullptr;
-		CPhysicalBlock *pBlockB = pHinge && !pHinge->IsMarkedForDestroy() ? pHinge->GetBlockB() : nullptr;
-		const bool StaticAnchor = pHinge && pHinge->HasStaticAnchor();
-		const bool Controlled = pHinge && pHinge->IsControlled();
-		bool Valid = false;
-		if(Controlled)
-		{
-			CPhysicalBlock *pBaseBlock = pBlockA;
-			CPhysicalBlock *pDrivenBlock = pBlockB;
-			const bool UsesProxy = pBaseBlock != nullptr;
-			Valid = pHinge && !pHinge->IsMarkedForDestroy() && pHinge->IsReadyForJoint() &&
-				pDrivenBlock && ActiveBlocks.find(pDrivenBlock) != ActiveBlocks.end() &&
-				(!pBaseBlock || ActiveBlocks.find(pBaseBlock) != ActiveBlocks.end()) &&
-				It->second.m_pBaseBlock == pBaseBlock &&
-				It->second.m_pDrivenBlock == pDrivenBlock &&
-				It->second.m_Controlled == true &&
-				It->second.m_UsesProxy == UsesProxy;
-		}
-		else
-		{
-			CPhysicalBlock *pJointBlockA = pBlockA ? pBlockA : pBlockB;
-			CPhysicalBlock *pJointBlockB = StaticAnchor ? nullptr : pBlockB;
-			Valid = pHinge && !pHinge->IsMarkedForDestroy() && pHinge->IsReadyForJoint() &&
-				pJointBlockA && ActiveBlocks.find(pJointBlockA) != ActiveBlocks.end() &&
-				(StaticAnchor || (pJointBlockB && ActiveBlocks.find(pJointBlockB) != ActiveBlocks.end())) &&
-				It->second.m_pBlockA == pJointBlockA &&
-				It->second.m_pBlockB == pJointBlockB &&
-				It->second.m_StaticAnchor == StaticAnchor &&
-				It->second.m_Controlled == false;
-		}
-		if(Valid)
-		{
-			++It;
-			continue;
-		}
-		World.DestroyJoint(It->second.m_pJoint);
-		if(It->second.m_pProxyBody)
-			World.DestroyBody(It->second.m_pProxyBody);
-		It = s_Box2D.m_HingeJoints.erase(It);
-	}
-
-	for(auto It = s_Box2D.m_BlockBodies.begin(); It != s_Box2D.m_BlockBodies.end();)
-	{
-		if(ActiveBlocks.find(It->first) != ActiveBlocks.end() && !It->first->IsMarkedForDestroy())
-		{
-			++It;
-			continue;
-		}
-		World.DestroyBody(It->second);
-		It = s_Box2D.m_BlockBodies.erase(It);
-	}
-
-	vec2 BoundsMin(10000000.0f, 10000000.0f);
-	vec2 BoundsMax(-10000000.0f, -10000000.0f);
-	for(SBlockBody &BodyData : vBodies)
-	{
-		CPhysicalBlock *pBlock = BodyData.m_pBlock;
-		const vec2 PredictedPos = pBlock->m_Pos + pBlock->m_Vel;
-		const vec2 SweepMin(minimum(pBlock->m_Pos.x, PredictedPos.x) - pBlock->m_Size.x - 64.0f,
-			minimum(pBlock->m_Pos.y, PredictedPos.y) - pBlock->m_Size.y - 64.0f);
-		const vec2 SweepMax(maximum(pBlock->m_Pos.x, PredictedPos.x) + pBlock->m_Size.x + 64.0f,
-			maximum(pBlock->m_Pos.y, PredictedPos.y) + pBlock->m_Size.y + 64.0f);
-		BoundsMin.x = minimum(BoundsMin.x, SweepMin.x);
-		BoundsMin.y = minimum(BoundsMin.y, SweepMin.y);
-		BoundsMax.x = maximum(BoundsMax.x, SweepMax.x);
-		BoundsMax.y = maximum(BoundsMax.y, SweepMax.y);
-
-		auto BodyIt = s_Box2D.m_BlockBodies.find(pBlock);
-		if(BodyIt == s_Box2D.m_BlockBodies.end())
-		{
-			BodyData.m_pBody = CreatePhysicalBlockBody(pBlock);
-			s_Box2D.m_BlockBodies.emplace(pBlock, BodyData.m_pBody);
-		}
-		else
-		{
-			BodyData.m_pBody = BodyIt->second;
-		}
-
-		const b2Vec2 BodyPos = BodyData.m_pBody->GetPosition();
-		const vec2 BodyPosPx(BodyPos.x * PhysScale, BodyPos.y * PhysScale);
-		if(length_squared(BodyPosPx - pBlock->m_Pos) > 4.0f || absolute(BodyData.m_pBody->GetAngle() - pBlock->m_Angle) > 0.08f)
-			BodyData.m_pBody->SetTransform(b2Vec2(pBlock->m_Pos.x * InvPhysScale, pBlock->m_Pos.y * InvPhysScale), pBlock->m_Angle);
-		BodyData.m_pBody->SetLinearVelocity(b2Vec2(pBlock->m_Vel.x * InvPhysScale, pBlock->m_Vel.y * InvPhysScale));
-		BodyData.m_pBody->SetAngularVelocity(pBlock->m_AngularVel);
-		BodyData.m_pBody->SetAwake(true);
-		BodyData.m_pBody->GetUserData().pointer = reinterpret_cast<uintptr_t>(pBlock);
-	}
-
-	CGameControllerBuilder *pController = (CGameControllerBuilder *)GameServer()->m_pController;
-	int MinGx = (int)floor(BoundsMin.x / 32.0f);
-	int MaxGx = (int)floor(BoundsMax.x / 32.0f);
-	int MinGy = (int)floor(BoundsMin.y / 32.0f);
-	int MaxGy = (int)floor(BoundsMax.y / 32.0f);
-	const int GridWidth = MaxGx - MinGx + 1;
-	const int GridHeight = MaxGy - MinGy + 1;
-	EnsureMapStaticBodies(MinGx, MaxGx, MinGy, MaxGy);
-	PruneUnusedMapStaticBodies();
-	std::vector<unsigned char> vStaticGrid;
-	if(GridWidth > 0 && GridHeight > 0)
-		vStaticGrid.resize((size_t)GridWidth * (size_t)GridHeight, 0);
-
-	if(pController)
-	{
-		const int VisibilityClient = vBodies[0].m_pBlock->m_OwnerId >= 0 && vBodies[0].m_pBlock->m_OwnerId < MAX_CLIENTS ? vBodies[0].m_pBlock->m_OwnerId : SERVER_DEMO_CLIENT;
-		for(int Gy = MinGy; Gy <= MaxGy; Gy++)
-		{
-			for(int Gx = MinGx; Gx <= MaxGx; Gx++)
-			{
-				CBuilderBlock *pBlock = pController->GetBlockAtGrid(Gx, Gy);
-				if(!pBlock || !pBlock->IsPlaced() || pBlock->IsMarkedForDestroy() || !pBlock->HasCollision())
-					continue;
-				CBuilderHinge *pHinge = pController->GetHingeAtGrid(Gx, Gy);
-				if(pHinge && !pHinge->IsMarkedForDestroy() && pHinge->HasStaticAnchor() &&
-					(pHinge->GetBaseBlock() == pBlock || pHinge->GetOverlayBlock() == pBlock))
-					continue;
-				if(!pController->IsBlockVisibleTo(pBlock->GetOwnerId(), VisibilityClient))
-					continue;
-				vStaticGrid[(size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx)] = 1;
-			}
-		}
-	}
-
-	std::unordered_set<SStaticRunKey, SStaticRunKeyHash> CurrentBuilderStaticRuns;
-	for(int Gy = MinGy; Gy <= MaxGy; Gy++)
-	{
-		for(int Gx = MinGx; Gx <= MaxGx;)
-		{
-			const size_t GridIndex = (size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx);
-			if(vStaticGrid.empty() || !vStaticGrid[GridIndex])
-			{
-				Gx++;
-				continue;
-			}
-
-			const int RunStart = Gx;
-			while(Gx <= MaxGx)
-			{
-				const size_t RunIndex = (size_t)(Gy - MinGy) * (size_t)GridWidth + (size_t)(Gx - MinGx);
-				if(!vStaticGrid[RunIndex])
-					break;
-				Gx++;
-			}
-			const int RunEnd = Gx - 1;
-			const SStaticRunKey Key = {RunStart, RunEnd, Gy};
-			CurrentBuilderStaticRuns.insert(Key);
-			if(s_Box2D.m_BuilderStaticBodiesByRun.find(Key) == s_Box2D.m_BuilderStaticBodiesByRun.end())
-				s_Box2D.m_BuilderStaticBodiesByRun.emplace(Key, SStaticBodyCacheEntry{CreateStaticRunBody(RunStart, RunEnd, Gy), Server()->Tick()});
-		}
-	}
-	for(auto It = s_Box2D.m_BuilderStaticBodiesByRun.begin(); It != s_Box2D.m_BuilderStaticBodiesByRun.end();)
-	{
-		if(CurrentBuilderStaticRuns.find(It->first) != CurrentBuilderStaticRuns.end())
-		{
-			++It;
-			continue;
-		}
-		World.DestroyBody(It->second.m_pBody);
-		It = s_Box2D.m_BuilderStaticBodiesByRun.erase(It);
-	}
-
-	std::vector<SCharacterBody> vCharacterBodies;
-	vCharacterBodies.reserve(MAX_CLIENTS);
-	const vec2 CharBoundsMin = BoundsMin - vec2(96.0f, 96.0f);
-	const vec2 CharBoundsMax = BoundsMax + vec2(96.0f, 96.0f);
-	for(CCharacter *pChar = (CCharacter *)GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_CHARACTER);
-		pChar; pChar = (CCharacter *)pChar->TypeNext())
-	{
-		if(!pChar->IsAlive() || !pChar->GetPlayer())
-			continue;
-		const vec2 CharPos = pChar->GetPos();
-		if(CharPos.x < CharBoundsMin.x || CharPos.x > CharBoundsMax.x || CharPos.y < CharBoundsMin.y || CharPos.y > CharBoundsMax.y)
-			continue;
-		vCharacterBodies.push_back({pChar, nullptr, false, false, vec2(0.0f, 0.0f)});
-	}
-
-	std::unordered_map<CCharacter *, SCharacterBody *> CharacterBodyByEntity;
-	CharacterBodyByEntity.reserve(vCharacterBodies.size());
-	for(SCharacterBody &CharData : vCharacterBodies)
-		CharacterBodyByEntity.emplace(CharData.m_pChar, &CharData);
-	std::unordered_map<CPhysicalBlock *, SBlockBody *> BlockBodyByEntity;
-	BlockBodyByEntity.reserve(vBodies.size());
-	for(SBlockBody &BodyData : vBodies)
-		BlockBodyByEntity.emplace(BodyData.m_pBlock, &BodyData);
-
-	for(SCharacterBody &CharData : vCharacterBodies)
-	{
-		CCharacter *pChar = CharData.m_pChar;
-		b2BodyDef BodyDef;
-		BodyDef.type = b2_dynamicBody;
-		BodyDef.position.Set(pChar->GetPos().x * InvPhysScale, pChar->GetPos().y * InvPhysScale);
-		BodyDef.linearVelocity.Set(pChar->Core()->m_Vel.x * InvPhysScale, pChar->Core()->m_Vel.y * InvPhysScale);
-		BodyDef.fixedRotation = true;
-		BodyDef.bullet = true;
-		BodyDef.userData.pointer = reinterpret_cast<uintptr_t>(pChar);
-		CharData.m_pBody = World.CreateBody(&BodyDef);
-
-		b2PolygonShape Shape;
-		const float TeeHalf = (CCharacterCore::PhysicalSize() * 0.5f) * InvPhysScale;
-		const float TeeBevel = 3.0f * InvPhysScale;
-		b2Vec2 aTeeVerts[8] = {
-			b2Vec2(-TeeHalf + TeeBevel, -TeeHalf),
-			b2Vec2(TeeHalf - TeeBevel, -TeeHalf),
-			b2Vec2(TeeHalf, -TeeHalf + TeeBevel),
-			b2Vec2(TeeHalf, TeeHalf - TeeBevel),
-			b2Vec2(TeeHalf - TeeBevel, TeeHalf),
-			b2Vec2(-TeeHalf + TeeBevel, TeeHalf),
-			b2Vec2(-TeeHalf, TeeHalf - TeeBevel),
-			b2Vec2(-TeeHalf, -TeeHalf + TeeBevel)};
-		Shape.Set(aTeeVerts, 8);
-		b2FixtureDef FixtureDef;
-		FixtureDef.shape = &Shape;
-		FixtureDef.density = 1.0f;
-		FixtureDef.friction = 0.03f;
-		FixtureDef.restitution = 0.0f;
-		FixtureDef.filter.categoryBits = Box2DCategoryCharacter;
-		FixtureDef.filter.maskBits = Box2DCategoryBlockCharacter | Box2DCategoryWheel | Box2DCategoryStatic;
-		CharData.m_pBody->CreateFixture(&FixtureDef);
-	}
-
-	if(!s_Box2D.m_pGroundBody)
-	{
-		b2BodyDef GroundBodyDef;
-		s_Box2D.m_pGroundBody = World.CreateBody(&GroundBodyDef);
-	}
-	for(CEntity *pEnt = GameServer()->m_World.FindFirst(CGameWorld::ENTTYPE_PICKUP);
-		pEnt; pEnt = pEnt->TypeNext())
-	{
-		CBuilderHinge *pHinge = dynamic_cast<CBuilderHinge *>(pEnt);
-		if(!pHinge || pHinge->IsMarkedForDestroy() || !pHinge->IsReadyForJoint())
-			continue;
-
-		CPhysicalBlock *pBlockA = pHinge->GetBlockA();
-		CPhysicalBlock *pBlockB = pHinge->GetBlockB();
-		const bool StaticAnchor = pHinge->HasStaticAnchor();
-		if(pHinge->IsControlled())
-		{
-			if(!pBlockB)
-				continue;
-			auto DrivenBodyIt = s_Box2D.m_BlockBodies.find(pBlockB);
-			if(DrivenBodyIt == s_Box2D.m_BlockBodies.end())
-				continue;
-			b2Body *pDrivenBody = DrivenBodyIt->second;
-			b2Body *pReferenceBody = s_Box2D.m_pGroundBody;
-			b2Body *pProxyBody = nullptr;
-			if(pBlockA)
-			{
-				auto BaseBodyIt = s_Box2D.m_BlockBodies.find(pBlockA);
-				if(BaseBodyIt == s_Box2D.m_BlockBodies.end())
-					continue;
-				b2Body *pBaseBody = BaseBodyIt->second;
-				b2BodyDef ProxyBodyDef;
-				ProxyBodyDef.type = b2_kinematicBody;
-				ProxyBodyDef.position = pBaseBody->GetPosition();
-				ProxyBodyDef.angle = pBaseBody->GetAngle();
-				ProxyBodyDef.linearVelocity = pBaseBody->GetLinearVelocity();
-				ProxyBodyDef.angularVelocity = pBaseBody->GetAngularVelocity();
-				pProxyBody = World.CreateBody(&ProxyBodyDef);
-				pReferenceBody = pProxyBody;
-			}
-			if(!pDrivenBody || !pReferenceBody || pDrivenBody == pReferenceBody)
-				continue;
-
-			auto JointIt = s_Box2D.m_HingeJoints.find(pHinge);
-			if(JointIt != s_Box2D.m_HingeJoints.end())
-				continue;
-
-			const vec2 Anchor = pHinge->GetAnchorPos();
-			b2RevoluteJointDef JointDef;
-			JointDef.bodyA = pDrivenBody;
-			JointDef.bodyB = pReferenceBody;
-			const vec2 DrivenLocal = pHinge->GetLocalAnchorB();
-			JointDef.localAnchorA.Set(DrivenLocal.x * InvPhysScale, DrivenLocal.y * InvPhysScale);
-			if(pBlockA)
-			{
-				const vec2 BaseLocal = pHinge->GetLocalAnchorA();
-				JointDef.localAnchorB.Set(BaseLocal.x * InvPhysScale, BaseLocal.y * InvPhysScale);
-			}
-			else
-			{
-				JointDef.localAnchorB = pReferenceBody->GetLocalPoint(b2Vec2(Anchor.x * InvPhysScale, Anchor.y * InvPhysScale));
-			}
-			JointDef.referenceAngle = pReferenceBody->GetAngle() - pDrivenBody->GetAngle();
-			JointDef.collideConnected = false;
-			JointDef.enableLimit = false;
-			JointDef.enableMotor = true;
-			JointDef.maxMotorTorque = 650.0f;
-			JointDef.motorSpeed = 0.0f;
-			b2RevoluteJoint *pJoint = static_cast<b2RevoluteJoint *>(World.CreateJoint(&JointDef));
-			s_Box2D.m_HingeJoints.emplace(pHinge, SHingeJointCacheEntry{pJoint, pProxyBody, pBlockB, pBlockA ? pBlockA : nullptr, pBlockA, pBlockB, !pBlockA, true, pBlockA != nullptr});
-			continue;
-		}
-
-		CPhysicalBlock *pJointBlockA = pBlockA ? pBlockA : pBlockB;
-		CPhysicalBlock *pJointBlockB = StaticAnchor ? nullptr : pBlockB;
-		auto BodyAIt = pJointBlockA ? s_Box2D.m_BlockBodies.find(pJointBlockA) : s_Box2D.m_BlockBodies.end();
-		auto BodyBIt = (!StaticAnchor && pJointBlockB) ? s_Box2D.m_BlockBodies.find(pJointBlockB) : s_Box2D.m_BlockBodies.end();
-		if(BodyAIt == s_Box2D.m_BlockBodies.end())
-			continue;
-		b2Body *pBodyA = BodyAIt->second;
-		b2Body *pBodyB = StaticAnchor ? s_Box2D.m_pGroundBody : (BodyBIt != s_Box2D.m_BlockBodies.end() ? BodyBIt->second : nullptr);
-		if(!pBodyA || !pBodyB || pBodyA == pBodyB)
-			continue;
-
-		auto JointIt = s_Box2D.m_HingeJoints.find(pHinge);
-		if(JointIt != s_Box2D.m_HingeJoints.end())
-			continue;
-
-		const vec2 Anchor = pHinge->GetAnchorPos();
-		b2RevoluteJointDef JointDef;
-		JointDef.bodyA = pBodyA;
-		JointDef.bodyB = pBodyB;
-		const vec2 LocalA = pBlockA ? pHinge->GetLocalAnchorA() : pHinge->GetLocalAnchorB();
-		JointDef.localAnchorA.Set(LocalA.x * InvPhysScale, LocalA.y * InvPhysScale);
-		if(StaticAnchor)
-			JointDef.localAnchorB = pBodyB->GetLocalPoint(b2Vec2(Anchor.x * InvPhysScale, Anchor.y * InvPhysScale));
-		else
-		{
-			const vec2 LocalB = pHinge->GetLocalAnchorB();
-			JointDef.localAnchorB.Set(LocalB.x * InvPhysScale, LocalB.y * InvPhysScale);
-		}
-		JointDef.referenceAngle = pBodyB->GetAngle() - pBodyA->GetAngle();
-		JointDef.collideConnected = false;
-		JointDef.enableLimit = false;
-		JointDef.enableMotor = false;
-		JointDef.maxMotorTorque = 0.0f;
-		JointDef.motorSpeed = 0.0f;
-		b2RevoluteJoint *pJoint = static_cast<b2RevoluteJoint *>(World.CreateJoint(&JointDef));
-		s_Box2D.m_HingeJoints.emplace(pHinge, SHingeJointCacheEntry{pJoint, nullptr, pJointBlockA, pJointBlockB, nullptr, nullptr, StaticAnchor, false, false});
-	}
-
-	for(auto &Entry : s_Box2D.m_HingeJoints)
-	{
-		CBuilderHinge *pHinge = Entry.first;
-		SHingeJointCacheEntry &Cache = Entry.second;
-		if(!pHinge || pHinge->IsMarkedForDestroy() || !Cache.m_Controlled || !Cache.m_pJoint)
-			continue;
-		if(Cache.m_UsesProxy && Cache.m_pBaseBlock && Cache.m_pProxyBody)
-		{
-			auto BaseBodyIt = s_Box2D.m_BlockBodies.find(Cache.m_pBaseBlock);
-			if(BaseBodyIt != s_Box2D.m_BlockBodies.end())
-			{
-				b2Body *pBaseBody = BaseBodyIt->second;
-				Cache.m_pProxyBody->SetTransform(pBaseBody->GetPosition(), pBaseBody->GetAngle());
-				Cache.m_pProxyBody->SetLinearVelocity(pBaseBody->GetLinearVelocity());
-				Cache.m_pProxyBody->SetAngularVelocity(pBaseBody->GetAngularVelocity());
-			}
-		}
-		const float Target = -pHinge->GetTargetAngle();
-		const float Current = Cache.m_pJoint->GetJointAngle();
-		const float Delta = std::clamp(Target - Current, -0.75f, 0.75f);
-		Cache.m_pJoint->EnableMotor(true);
-		Cache.m_pJoint->SetMaxMotorTorque(650.0f);
-		Cache.m_pJoint->SetMotorSpeed(Delta * 6.0f);
-	}
-	for(const auto &Entry : s_Box2D.m_HingeJoints)
-	{
-		const SHingeJointCacheEntry &Cache = Entry.second;
-		if(Cache.m_Controlled && Cache.m_pBaseBlock && Cache.m_pDrivenBlock)
-			s_BuilderContactFilter.m_NoCollideBlockPairs.insert(MakeNoCollidePair(Cache.m_pBaseBlock, Cache.m_pDrivenBlock));
-	}
-
-	const int SubSteps = std::clamp(g_Config.m_SvBuilderPhysicsSubsteps, 1, 8);
-	const float TimeStep = BuilderPhysicsStepScale(Server()->TickSpeed()) / (float)SubSteps;
-	for(int i = 0; i < SubSteps; i++)
-		World.Step(TimeStep, 12, 8);
-
-	int ProcessedContacts = 0;
-	static constexpr int MaxProcessedContacts = 4096;
-	for(b2Contact *pContact = World.GetContactList(); pContact && ProcessedContacts < MaxProcessedContacts; pContact = pContact->GetNext(), ProcessedContacts++)
-	{
-		if(!pContact->IsTouching())
-			continue;
-		b2Body *pBodyA = pContact->GetFixtureA()->GetBody();
-		b2Body *pBodyB = pContact->GetFixtureB()->GetBody();
-		const uint16_t CategoryA = pContact->GetFixtureA()->GetFilterData().categoryBits;
-		const uint16_t CategoryB = pContact->GetFixtureB()->GetFilterData().categoryBits;
-		const bool StaticA = (CategoryA & Box2DCategoryStatic) != 0;
-		const bool StaticB = (CategoryB & Box2DCategoryStatic) != 0;
-		const bool CharacterA = (CategoryA & Box2DCategoryCharacter) != 0;
-		const bool CharacterB = (CategoryB & Box2DCategoryCharacter) != 0;
-		const bool WheelA = (CategoryA & Box2DCategoryWheel) != 0;
-		const bool WheelB = (CategoryB & Box2DCategoryWheel) != 0;
-		const bool BlockA = (CategoryA & (Box2DCategoryBlockSolver | Box2DCategoryBlockCharacter)) != 0;
-		const bool BlockB = (CategoryB & (Box2DCategoryBlockSolver | Box2DCategoryBlockCharacter)) != 0;
-		CCharacter *pCharA = CharacterA ? reinterpret_cast<CCharacter *>(pBodyA->GetUserData().pointer) : nullptr;
-		CCharacter *pCharB = CharacterB ? reinterpret_cast<CCharacter *>(pBodyB->GetUserData().pointer) : nullptr;
-		CPhysicalBlock *pBlockA = BlockA ? reinterpret_cast<CPhysicalBlock *>(pBodyA->GetUserData().pointer) : nullptr;
-		CPhysicalBlock *pBlockB = BlockB ? reinterpret_cast<CPhysicalBlock *>(pBodyB->GetUserData().pointer) : nullptr;
-		CBuilderWheel *pWheelA = WheelA ? reinterpret_cast<CBuilderWheel *>(pBodyA->GetUserData().pointer) : nullptr;
-		CBuilderWheel *pWheelB = WheelB ? reinterpret_cast<CBuilderWheel *>(pBodyB->GetUserData().pointer) : nullptr;
-
-		if((pBlockA && StaticB) || (pBlockB && StaticA) || (pWheelA && StaticB) || (pWheelB && StaticA))
-		{
-			CPhysicalBlock *pWheelBlock = pWheelA ? pWheelA->GetAttachedPhysicalBlock() : (pWheelB ? pWheelB->GetAttachedPhysicalBlock() : nullptr);
-			CPhysicalBlock *pBlock = pBlockA ? pBlockA : (pBlockB ? pBlockB : pWheelBlock);
-			auto BlockBodyIt = BlockBodyByEntity.find(pBlock);
-			if(BlockBodyIt != BlockBodyByEntity.end())
-			{
-				b2WorldManifold WorldManifold;
-				pContact->GetWorldManifold(&WorldManifold);
-				const b2Vec2 Normal = WorldManifold.normal;
-				const bool DynamicBodyIsA = pBlockA || pWheelA;
-				const b2Vec2 NormalOnBlock = DynamicBodyIsA ? b2Vec2(-Normal.x, -Normal.y) : Normal;
-				if(NormalOnBlock.y < -0.45f && absolute(NormalOnBlock.y) > absolute(NormalOnBlock.x))
-					BlockBodyIt->second->m_HasStaticSupportContact = true;
-				else if(absolute(NormalOnBlock.x) > 0.45f)
-					BlockBodyIt->second->m_HasStaticSideContact = true;
-			}
-		}
-
-		CCharacter *pChar = pCharA ? pCharA : pCharB;
-		CPhysicalBlock *pWheelBlockForChar = pWheelA ? pWheelA->GetAttachedPhysicalBlock() : (pWheelB ? pWheelB->GetAttachedPhysicalBlock() : nullptr);
-		CPhysicalBlock *pBlock = pBlockA ? pBlockA : (pBlockB ? pBlockB : pWheelBlockForChar);
-		if(!pChar)
-			continue;
-		const bool HasBlockContact = (pCharA && (pBlockB || pWheelB)) || (pCharB && (pBlockA || pWheelA));
-		if(!HasBlockContact)
-			continue;
-
-		auto CharBodyIt = CharacterBodyByEntity.find(pChar);
-		if(CharBodyIt == CharacterBodyByEntity.end())
-			continue;
-		SCharacterBody *pCharData = CharBodyIt->second;
-		pCharData->m_HasBlockContact = true;
-
-		b2WorldManifold WorldManifold;
-		pContact->GetWorldManifold(&WorldManifold);
-		const b2Vec2 Normal = WorldManifold.normal;
-		const b2Vec2 NormalOnChar = pCharA ? b2Vec2(-Normal.x, -Normal.y) : Normal;
-		const vec2 CharNormal(NormalOnChar.x, NormalOnChar.y);
-		pCharData->m_BlockNormal += vec2(NormalOnChar.x, NormalOnChar.y);
-		if(NormalOnChar.y < -0.45f && absolute(NormalOnChar.y) > absolute(NormalOnChar.x))
-			pCharData->m_SupportedByBlock = true;
-
-		b2Body *pBlockBody = pBlockA ? pBodyA : (pBlockB ? pBodyB : (pWheelA ? pBodyA : (pWheelB ? pBodyB : nullptr)));
-		if(pBlock && pBlockBody)
-		{
-			b2Vec2 BlockVel = pBlockBody->GetLinearVelocity();
-			const vec2 BlockVelPx(BlockVel.x * PhysScale, BlockVel.y * PhysScale);
-			const vec2 CharVel = pChar->Core()->m_Vel;
-			if(absolute(CharNormal.x) > absolute(CharNormal.y) * 1.2f)
-			{
-				const vec2 PushDir = -CharNormal;
-				const float RelativePush = dot(CharVel - BlockVelPx, PushDir);
-				if(RelativePush > 0.5f)
-				{
-					const float MassScale = maximum(std::sqrt(maximum(pBlockBody->GetMass(), 1.0f)), 1.0f);
-					const float PushAmount = minimum(RelativePush * 0.18f / MassScale, 4.5f);
-					BlockVel.x += PushDir.x * PushAmount * InvPhysScale;
-					BlockVel.y += PushDir.y * PushAmount * InvPhysScale;
-					pBlockBody->SetLinearVelocity(BlockVel);
-				}
-			}
-			else if(CharNormal.y < -0.45f)
-			{
-				const float AddedX = BlockVel.x - pBlock->m_Vel.x * InvPhysScale;
-				if(absolute(AddedX) > 0.001f && AddedX * CharVel.x > 0.0f)
-				{
-					BlockVel.x -= AddedX * 0.72f;
-					pBlockBody->SetLinearVelocity(BlockVel);
-				}
-			}
-		}
-	}
-
-	for(SBlockBody &BodyData : vBodies)
-	{
-		CPhysicalBlock *pBlock = BodyData.m_pBlock;
-		if(!pBlock || pBlock->IsMarkedForDestroy() || !BodyData.m_pBody)
-			continue;
-
-		const b2Vec2 BodyPos = BodyData.m_pBody->GetPosition();
-		const b2Vec2 BodyVel = BodyData.m_pBody->GetLinearVelocity();
-		const vec2 SolvedPos = vec2(BodyPos.x * PhysScale, BodyPos.y * PhysScale);
-		const float SolvedAngle = BodyData.m_pBody->GetAngle();
-		const vec2 StartVel = pBlock->m_Vel;
-		vec2 SolvedVel(BodyVel.x * PhysScale, BodyVel.y * PhysScale);
-		if(!IsFiniteVec(SolvedPos) || !IsFiniteVec(SolvedVel) || !std::isfinite(SolvedAngle) || !std::isfinite(BodyData.m_pBody->GetAngularVelocity()))
-		{
-			pBlock->Reset();
-			continue;
-		}
-
-		vec2 SolveDelta = SolvedPos - BodyData.m_StartPos;
-		bool ExcessiveSolveDelta = false;
-		if(length(SolveDelta) > 96.0f)
-		{
-			SolveDelta = ClampVectorLength(SolveDelta, 96.0f);
-			ExcessiveSolveDelta = true;
-		}
-
-		pBlock->m_Pos = BodyData.m_StartPos + SolveDelta;
-		pBlock->m_Angle = std::isfinite(SolvedAngle) ? SolvedAngle : BodyData.m_StartAngle;
-
-		if(BodyData.m_HasStaticSupportContact && !BodyData.m_HasStaticSideContact)
-		{
-			const float MaxSupportAccel = 1.35f + minimum(absolute(pBlock->m_AngularVel) * 10.0f, 1.4f);
-			const float DeltaX = std::clamp(SolvedVel.x - StartVel.x, -MaxSupportAccel, MaxSupportAccel);
-			SolvedVel.x = StartVel.x + DeltaX;
-		}
-		pBlock->m_Vel = SolvedVel;
-		pBlock->m_AngularVel = BodyData.m_pBody->GetAngularVelocity();
-		if(ExcessiveSolveDelta)
-		{
-			pBlock->m_Vel *= 0.35f;
-			pBlock->m_AngularVel *= 0.35f;
-		}
-		pBlock->m_Vel.x = std::clamp(pBlock->m_Vel.x, -64.0f, 64.0f);
-		pBlock->m_Vel.y = std::clamp(pBlock->m_Vel.y, -64.0f, 64.0f);
-		if(absolute(pBlock->m_AngularVel) > 0.14f && length(pBlock->m_Vel) > 18.0f)
-			pBlock->m_AngularVel *= 0.82f;
-		pBlock->m_AngularVel = std::clamp(pBlock->m_AngularVel, -0.16f, 0.16f);
-		pBlock->m_Grounded = false;
-		pBlock->m_BlockedLeft = false;
-		pBlock->m_BlockedRight = false;
-		pBlock->m_BlockedUp = false;
-		if(pBlock->GameLayerClipped(pBlock->m_Pos))
-			pBlock->Reset();
-	}
-
-	for(SCharacterBody &CharData : vCharacterBodies)
-	{
-		CCharacter *pChar = CharData.m_pChar;
-		if(!pChar || !pChar->IsAlive() || !CharData.m_pBody || !CharData.m_HasBlockContact)
-			continue;
-
-		const b2Vec2 BodyPos = CharData.m_pBody->GetPosition();
-		const b2Vec2 BodyVel = CharData.m_pBody->GetLinearVelocity();
-		vec2 SolvedPos(BodyPos.x * PhysScale, BodyPos.y * PhysScale);
-		const vec2 CurrentPos = pChar->GetPos();
-		vec2 Delta = SolvedPos - CurrentPos;
-		if(length_squared(CharData.m_BlockNormal) > 0.0001f)
-		{
-			const vec2 Normal = normalize(CharData.m_BlockNormal);
-			const float AlongNormal = maximum(0.0f, dot(Delta, Normal));
-			vec2 TangentDelta = Delta - Normal * dot(Delta, Normal);
-			const float TangentLength = length(TangentDelta);
-			const float TangentLimit = CharData.m_SupportedByBlock ? 4.0f : 1.5f;
-			if(TangentLength > TangentLimit)
-				TangentDelta *= TangentLimit / TangentLength;
-			Delta = Normal * minimum(AlongNormal, 32.0f) + TangentDelta;
-			SolvedPos = CurrentPos + Delta;
-		}
-		const float DeltaLength = length(Delta);
-		if(DeltaLength > 48.0f)
-			SolvedPos = CurrentPos + Delta * (48.0f / DeltaLength);
-		if(Collision()->TestBox(SolvedPos, CCharacterCore::PhysicalSizeVec2()))
-		{
-			vec2 SafePos = CurrentPos;
-			const vec2 XOnly(SolvedPos.x, CurrentPos.y);
-			const vec2 YOnly(CurrentPos.x, SolvedPos.y);
-			if(!Collision()->TestBox(XOnly, CCharacterCore::PhysicalSizeVec2()))
-				SafePos = XOnly;
-			else if(!Collision()->TestBox(YOnly, CCharacterCore::PhysicalSizeVec2()))
-				SafePos = YOnly;
-			else
-			{
-				const vec2 SafeDelta = SolvedPos - CurrentPos;
-				const float SafeDeltaLen = length(SafeDelta);
-				const int Steps = std::clamp((int)(SafeDeltaLen / 2.0f) + 1, 1, 24);
-				for(int Step = 1; Step <= Steps; Step++)
-				{
-					const vec2 Candidate = CurrentPos + SafeDelta * ((float)Step / (float)Steps);
-					if(Collision()->TestBox(Candidate, CCharacterCore::PhysicalSizeVec2()))
-						break;
-					SafePos = Candidate;
-				}
-			}
-			if(distance(SafePos, CurrentPos) <= 0.01f)
-				continue;
-			SolvedPos = SafePos;
-		}
-
-		vec2 SolvedVel(BodyVel.x * PhysScale, BodyVel.y * PhysScale);
-		const vec2 CurrentVel = pChar->Core()->m_Vel;
-		SolvedVel.x = CurrentVel.x + std::clamp(SolvedVel.x - CurrentVel.x, -6.0f, 6.0f);
-		SolvedVel.y = CurrentVel.y + std::clamp(SolvedVel.y - CurrentVel.y, -8.0f, 8.0f);
-
-		pChar->SetPosition(SolvedPos);
-		pChar->m_Pos = SolvedPos;
-		pChar->SetVelocity(SolvedVel);
-		if(CharData.m_SupportedByBlock)
-			pChar->ResetJumps();
-	}
-
-	for(SCharacterBody &CharData : vCharacterBodies)
-	{
-		if(CharData.m_pBody)
-			World.DestroyBody(CharData.m_pBody);
 	}
 }
 
@@ -2592,8 +1770,7 @@ void CPhysicalBlock::ResolveCharacterCollisions()
 					NewVel -= Normal * (NewVelIntoBlock - BlockVelIntoTee);
 			}
 
-			m_Vel.x = std::clamp(m_Vel.x, -64.0f, 64.0f);
-			m_Vel.y = std::clamp(m_Vel.y, -64.0f, 64.0f);
+			m_Vel = ClampBuilderPhysicalVelocity(m_Vel);
 			m_AngularVel = std::clamp(m_AngularVel, -0.25f, 0.25f);
 			if(Collision()->TestBox(NewPos, CCharacterCore::PhysicalSizeVec2()))
 			{

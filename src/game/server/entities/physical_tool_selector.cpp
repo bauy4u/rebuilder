@@ -93,6 +93,10 @@ void CPhysicalToolSelector::Snap(int SnappingClient)
 		DrawWheelIcon(SnappingClient);
 	else if(m_Tool == PHYSICALTOOL_HINGE)
 		DrawHingeIcon(SnappingClient);
+	else if(m_Tool == PHYSICALTOOL_SLIDER)
+		DrawSliderIcon(SnappingClient);
+	else if(m_Tool == PHYSICALTOOL_WEIGHT)
+		DrawWeightIcon(SnappingClient);
 	else if(m_Tool == PHYSICALTOOL_ROTOR)
 		DrawRotorIcon(SnappingClient);
 	else
@@ -211,6 +215,53 @@ void CPhysicalToolSelector::DrawHingeIcon(int SnappingClient)
 		GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4 + i], aFront[i], aFront[(i + 1) % 4], Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
 	}
 	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[8], m_Pos, m_Pos + RotateLocal(vec2(1.0f, 0.0f)), Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, 0xFFFFFF);
+}
+
+void CPhysicalToolSelector::DrawSliderIcon(int SnappingClient)
+{
+	EnsureLaserIds(7);
+
+	const int Ver = GameServer()->GetClientVersion(SnappingClient);
+	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
+	const int Color = m_IsHovered ? 0xFFFFFF : 0xBFE9FF;
+	const vec2 RailA = m_Pos + RotateLocal(vec2(-27.0f, 0.0f));
+	const vec2 RailB = m_Pos + RotateLocal(vec2(27.0f, 0.0f));
+	const vec2 CarL = m_Pos + RotateLocal(vec2(-10.0f, -13.0f));
+	const vec2 CarR = m_Pos + RotateLocal(vec2(10.0f, -13.0f));
+	const vec2 CarLB = m_Pos + RotateLocal(vec2(-10.0f, 13.0f));
+	const vec2 CarRB = m_Pos + RotateLocal(vec2(10.0f, 13.0f));
+
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[0], RailA, RailB, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[1], RailA + RotateLocal(vec2(0.0f, -7.0f)), RailA + RotateLocal(vec2(0.0f, 7.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[2], RailB + RotateLocal(vec2(0.0f, -7.0f)), RailB + RotateLocal(vec2(0.0f, 7.0f)), Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[3], CarL, CarR, Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], CarRB, CarLB, Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], CarL, CarLB, Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], CarR, CarRB, Server()->Tick(), -1, LASERTYPE_SHOTGUN, 0, Color);
+}
+
+void CPhysicalToolSelector::DrawWeightIcon(int SnappingClient)
+{
+	EnsureLaserIds(9);
+
+	const int Ver = GameServer()->GetClientVersion(SnappingClient);
+	const CSnapContext Ctx(Ver, Server()->IsSixup(SnappingClient), SnappingClient);
+	const int Color = m_IsHovered ? 0xFFFFFF : 0x66CCFF;
+	const vec2 PlateL = m_Pos + RotateLocal(vec2(-25.0f, 16.0f));
+	const vec2 PlateR = m_Pos + RotateLocal(vec2(25.0f, 16.0f));
+	const vec2 TopL = m_Pos + RotateLocal(vec2(-17.0f, 5.0f));
+	const vec2 TopR = m_Pos + RotateLocal(vec2(17.0f, 5.0f));
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[0], PlateL, PlateR, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[1], TopL, TopR, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[2], PlateL, TopL, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[3], PlateR, TopR, Server()->Tick(), -1, LASERTYPE_RIFLE, 0, Color);
+
+	const vec2 PinBase = m_Pos + RotateLocal(vec2(0.0f, 5.0f));
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[4], m_Pos + RotateLocal(vec2(0.0f, -21.0f)), PinBase, Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[5], m_Pos + RotateLocal(vec2(-13.0f, -21.0f)), m_Pos + RotateLocal(vec2(13.0f, -21.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[6], m_Pos + RotateLocal(vec2(-13.0f, -21.0f)), m_Pos + RotateLocal(vec2(-8.0f, -10.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[7], m_Pos + RotateLocal(vec2(13.0f, -21.0f)), m_Pos + RotateLocal(vec2(8.0f, -10.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
+	GameServer()->SnapLaserObject(Ctx, m_vLaserIds[8], m_Pos + RotateLocal(vec2(-8.0f, -10.0f)), m_Pos + RotateLocal(vec2(8.0f, -10.0f)), Server()->Tick(), -1, LASERTYPE_FREEZE, 0, Color);
 }
 
 void CPhysicalToolSelector::DrawRotorIcon(int SnappingClient)

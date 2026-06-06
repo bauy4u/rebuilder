@@ -13,6 +13,7 @@ class CBuilderSeat;
 class CBuilderThruster;
 class CBuilderSignal;
 class CBuilderHinge;
+class CCharacter;
 
 enum class ERopeAnchorType
 {
@@ -25,6 +26,7 @@ enum class ERopeAnchorType
 	SIGNAL,
 	HINGE,
 	PHYSICAL_BLOCK,
+	PLAYER,
 };
 
 struct SBuilderRopeAnchor
@@ -38,6 +40,7 @@ struct SBuilderRopeAnchor
 	CBuilderThruster *m_pThruster = nullptr;
 	CBuilderSignal *m_pSignal = nullptr;
 	CBuilderHinge *m_pHinge = nullptr;
+	CCharacter *m_pCharacter = nullptr;
 	vec2 m_LocalPos = vec2(0.0f, 0.0f);
 	int m_BlockOwner = -1;
 	int m_BlockType = -1;
@@ -52,6 +55,8 @@ class CBuilderRope : public CEntity
 	SBuilderRopeAnchor m_AnchorB;
 	float m_OriginalLength;
 	float m_RestLength;
+	float m_SpringStiffness;
+	int m_Mode;
 	std::vector<int> m_vPointIds;
 
 	bool GetAnchorPos(const SBuilderRopeAnchor &Anchor, vec2 *pOutPos) const;
@@ -62,7 +67,7 @@ class CBuilderRope : public CEntity
 	std::vector<vec2> BuildVisualPoints(vec2 PosA, vec2 PosB) const;
 
 public:
-	CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB);
+	CBuilderRope(CGameWorld *pGameWorld, int OwnerId, const SBuilderRopeAnchor &AnchorA, const SBuilderRopeAnchor &AnchorB, int Mode = 0);
 	~CBuilderRope() override;
 
 	void Reset() override { m_MarkedForDestroy = true; }
@@ -73,8 +78,15 @@ public:
 	float GetRestLength() const { return m_RestLength; }
 	float GetOriginalLength() const { return m_OriginalLength; }
 	float GetRestScale() const { return m_OriginalLength > 0.0f ? m_RestLength / m_OriginalLength : 1.0f; }
+	int GetMode() const { return m_Mode; }
+	bool IsSpring() const { return m_Mode == 2; }
+	float GetSpringStiffness() const { return m_SpringStiffness; }
+	bool IsRigidRod() const { return IsSpring() && m_SpringStiffness >= 0.995f; }
+	const SBuilderRopeAnchor &GetAnchorA() const { return m_AnchorA; }
+	const SBuilderRopeAnchor &GetAnchorB() const { return m_AnchorB; }
 	void SetRestLength(float Length);
 	void SetRestScale(float Scale);
+	void SetSpringStiffness(float Stiffness);
 	void OnWinchDestroyed(CBuilderWinch *pWinch);
 	void OnBuilderBlockGroupPhysicalized(const std::set<CBuilderBlock *> &Group, CPhysicalBlock *pPhysicalBlock);
 

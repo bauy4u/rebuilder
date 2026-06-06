@@ -11,6 +11,7 @@
 #include <algorithm> 
 #include <queue>
 #include <unordered_map>
+#include <string>
 class CBuilderBlock;
 class CBlockSelector;
 class CDoor;
@@ -39,6 +40,11 @@ enum ESelectionStage
 	SELECTSTAGE_THRUSTER_DIRECTION = 7,
 	SELECTSTAGE_TOOL_CATEGORY = 8,
 	SELECTSTAGE_SIGNAL_TOOL = 9,
+	SELECTSTAGE_LASER_TOOL = 10,
+	SELECTSTAGE_BLUEPRINT_SELECT = 11,
+	SELECTSTAGE_BLUEPRINT_READY = 12,
+	SELECTSTAGE_BLUEPRINT_PLACE = 13,
+	SELECTSTAGE_SLIDER_AXIS = 14,
 };
 
 enum EGrenadeToolCategory
@@ -55,8 +61,10 @@ enum EPhysicalTool
 	PHYSICALTOOL_THRUSTER = 2,
 	PHYSICALTOOL_WHEEL = 3,
 	PHYSICALTOOL_HINGE = 4,
+	PHYSICALTOOL_SLIDER = 5,
+	PHYSICALTOOL_WEIGHT = 6,
 	// Temporarily hidden from the player menu while rotor behavior is being tuned.
-	PHYSICALTOOL_ROTOR = 5,
+	PHYSICALTOOL_ROTOR = 7,
 	NUM_PHYSICALTOOLS_WITH_HIDDEN,
 	NUM_PHYSICALTOOLS = PHYSICALTOOL_ROTOR,
 };
@@ -76,6 +84,11 @@ enum ESignalTool
 	SIGNALTOOL_RESISTOR = 10,
 	SIGNALTOOL_PULSE = 11,
 	SIGNALTOOL_CLOCK = 12,
+	SIGNALTOOL_DISTANCE_SENSOR = 13,
+	SIGNALTOOL_VELOCITY_SENSOR = 14,
+	SIGNALTOOL_ANGLE_SENSOR = 15,
+	SIGNALTOOL_RANDOMIZER = 16,
+	SIGNALTOOL_LATCH = 17,
 	NUM_SIGNALTOOLS,
 };
 
@@ -83,6 +96,7 @@ enum ERopeToolMode
 {
 	ROPETOOLMODE_ROPE = 0,
 	ROPETOOLMODE_WIRE = 1,
+	ROPETOOLMODE_SPRING = 2,
 	NUM_ROPESTYLES,
 };
 
@@ -92,6 +106,19 @@ enum EDrivingSeatMode
 	DRIVINGSEAT_MENU,
 	DRIVINGSEAT_WINCH,
 	DRIVINGSEAT_THRUSTER,
+};
+
+enum EWinchAdjustMode
+{
+	WINCH_ADJUST_LENGTH = 0,
+	WINCH_ADJUST_STIFFNESS = 1,
+};
+
+enum ELaserTool
+{
+	LASERTOOL_ACTIVATE = 0,
+	LASERTOOL_MOVE = 1,
+	NUM_LASERTOOLS,
 };
 
 class CGameControllerBuilder : public CGameControllerDDRace  
@@ -122,7 +149,15 @@ protected:
 	SBuilderRopeAnchor m_aPlayerRopeAnchor[MAX_CLIENTS];
 	int m_aPlayerRopeStyle[MAX_CLIENTS];
 	CBuilderWinch *m_apPlayerOperatingWinch[MAX_CLIENTS];
+	int m_aPlayerWinchAdjustMode[MAX_CLIENTS];
 	int m_aPlayerGrenadeToolCategory[MAX_CLIENTS];
+	int m_aPlayerLaserTool[MAX_CLIENTS];
+	CPhysicalBlock *m_apPlayerMovingPhysicalBlock[MAX_CLIENTS];
+	vec2 m_aPlayerMovingBlockOffset[MAX_CLIENTS];
+	vec2 m_aPlayerMovingBlockStartPos[MAX_CLIENTS];
+	float m_aPlayerMovingBlockAngle[MAX_CLIENTS];
+	float m_aPlayerMovingBlockStartAngle[MAX_CLIENTS];
+	int m_aPlayerMoveMarkerId[MAX_CLIENTS];
 	int m_aPlayerPhysicalTool[MAX_CLIENTS];
 	int m_aPlayerSignalTool[MAX_CLIENTS];
 	CBuilderSeat *m_apPlayerDrivingSeat[MAX_CLIENTS];
@@ -136,6 +171,16 @@ protected:
 	int m_aPlayerPrevJumpInput[MAX_CLIENTS];
 	vec2 m_aPlayerThrusterDirection[MAX_CLIENTS];
 	vec2 m_aPlayerPendingThrusterDirection[MAX_CLIENTS];
+	vec2 m_aPlayerSliderAxis[MAX_CLIENTS];
+	vec2 m_aPlayerPendingSliderAxis[MAX_CLIENTS];
+	bool m_aPlayerBlueprintHasFirstCorner[MAX_CLIENTS];
+	vec2 m_aPlayerBlueprintCornerA[MAX_CLIENTS];
+	vec2 m_aPlayerBlueprintCornerB[MAX_CLIENTS];
+	vec2 m_aPlayerBlueprintPlaceSize[MAX_CLIENTS];
+	int m_aPlayerBlueprintPrevFire[MAX_CLIENTS];
+	int m_aPlayerBlueprintPrevHook[MAX_CLIENTS];
+	int m_aPlayerBlueprintLaserIds[MAX_CLIENTS][8];
+	std::string m_aPlayerBlueprintPlaceName[MAX_CLIENTS];
 	
 
     int m_aPlayerBroadcastTick[MAX_CLIENTS]; 
@@ -231,12 +276,14 @@ public:
 	virtual bool OnBuilderThrusterPlaced(int ClientId, vec2 Pos, CBuilderThruster *pThruster);
 	virtual bool OnBuilderWheelPlaced(int ClientId, vec2 Pos, CBuilderWheel *pWheel);
 	virtual bool OnBuilderHingePlaced(int ClientId, vec2 Pos, CBuilderHinge *pHinge);
+	virtual bool OnBuilderSliderPlaced(int ClientId, vec2 Pos, class CBuilderSlider *pSlider);
 	virtual bool OnBuilderSignalPlaced(int ClientId, vec2 Pos, CBuilderSignal *pSignal);
 	void OnBuilderSeatDestroyed(CBuilderSeat *pSeat);
 	void OnBuilderWinchDestroyed(CBuilderWinch *pWinch);
 	void OnBuilderThrusterDestroyed(CBuilderThruster *pThruster);
 	void OnBuilderWheelDestroyed(CBuilderWheel *pWheel);
 	void OnBuilderHingeDestroyed(CBuilderHinge *pHinge);
+	void OnBuilderSliderDestroyed(class CBuilderSlider *pSlider);
 
     // 拆除模式管理方法  
     void EnterDemolishMode(int ClientId);  
@@ -266,7 +313,18 @@ public:
     void EnterSelectionMode(int ClientId);  
     void ExitSelectionMode(int ClientId);  
     void CreateBlockSelectionPreview(int ClientId);
-    void OnBlockTypeSelected(int ClientId, int BlockType);
+	void OnBlockTypeSelected(int ClientId, int BlockType);
+	void EnterBlueprintSelectionMode(int ClientId);
+	void TickBlueprintTool(int ClientId, class CCharacter *pChr);
+	void CancelBlueprintMode(int ClientId, bool Notify);
+	void SnapBlueprintTool(int SnappingClient);
+	void HandleBlueprintCommand(int ClientId, const char *pArgs);
+	bool SaveBlueprintSelection(int ClientId, const char *pName);
+	bool LoadBlueprintForPlacement(int ClientId, const char *pName);
+	bool PlaceBlueprint(int ClientId, vec2 AnchorPos);
+	void SendBlueprintHelp(int ClientId);
+	void SendBlueprintList(int ClientId);
+	void VoteBlueprint(int ClientId, const char *pName, int Delta);
 	void EnterRopeStyleSelectionMode(int ClientId);
 	void CreateRopeStyleSelectionPreview(int ClientId);
 	void OnRopeStyleSelected(int ClientId, int Style);
@@ -274,6 +332,11 @@ public:
 	int GetHoveredRopeStyle(int ClientId);
 	int GetRopeLaserType(int ClientId) const;
 	const char *GetRopeStyleName(int Style) const;
+	void EnterLaserToolSelectionMode(int ClientId);
+	void CreateLaserToolSelectionPreview(int ClientId);
+	void OnLaserToolSelected(int ClientId, int Tool);
+	int GetHoveredLaserTool(int ClientId);
+	const char *GetLaserToolName(int Tool) const;
 	void EnterToolCategorySelectionMode(int ClientId);
 	void CreateToolCategorySelectionPreview(int ClientId);
 	void OnToolCategorySelected(int ClientId, int Category);
@@ -318,8 +381,14 @@ public:
     bool IsOutlineBoundsClipped(CBuilderBlock *pLeader, int SnappingClient);
     CBuilderBlock *IntersectActivatableBlock(int ClientId, vec2 From, vec2 To);
     bool ActivatePhysicalBlock(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks = nullptr);
-    bool ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks = nullptr);
+	bool ActivateFreezeFlow(int ClientId, CBuilderBlock *pBlock, int *pActivatedBlocks = nullptr);
 	class CPhysicalBlock *IntersectPhysicalBlock(int ClientId, vec2 From, vec2 To, vec2 *pOutHit = nullptr);
+	bool CanMovePhysicalBlock(int ClientId, class CPhysicalBlock *pBlock, bool Notify);
+	class CPhysicalBlock *GetHoveredPhysicalBlock(int ClientId, class CCharacter *pChr, vec2 *pOutMousePos = nullptr);
+	void TickLaserMoveTool(int ClientId, class CCharacter *pChr);
+	bool HandleLaserMoveToolFire(class CCharacter *pChr);
+	void CancelMovingPhysicalBlock(int ClientId, bool Notify);
+	void SnapLaserMoveMarker(int SnappingClient);
 	bool TryDephysicalizeBlock(int ClientId, class CPhysicalBlock *pBlock, int *pRestoredBlocks = nullptr);
 	bool FindDephysicalizeRestoreCells(int ClientId, class CPhysicalBlock *pBlock, vec2 *pOutAnchor, std::vector<vec2> *pvOutCells);
 	bool CanRestorePhysicalShapeAt(int ClientId, class CPhysicalBlock *pBlock, vec2 AnchorPos, std::vector<vec2> *pvOutCells);
@@ -343,6 +412,8 @@ public:
 	void AttachNearbyThrustersToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
 	void AttachNearbyWheelsToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
 	void AttachNearbyHingesToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
+	void AttachNearbySlidersToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
+	void AttachNearbySignalsToPhysicalBlock(int ClientId, const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
 	void RefreshBuilderBlockAnchorsToPhysicalBlock(const std::set<CBuilderBlock *> &Group, class CPhysicalBlock *pPhysicalBlock);
 	bool ConnectSeatToWinch(int ClientId, CBuilderSeat *pSeat, CBuilderWinch *pWinch);
 	bool ConnectSeatToThruster(int ClientId, CBuilderSeat *pSeat, CBuilderThruster *pThruster);

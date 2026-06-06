@@ -2744,10 +2744,14 @@ if(SERVER)
     ddracecommands.cpp
     entities/block_selector.cpp
     entities/block_selector.h
+    entities/laser_tool_selector.cpp
+    entities/laser_tool_selector.h
     entities/rope_style_selector.cpp
     entities/rope_style_selector.h
     entities/builder_block.cpp
     entities/builder_block.h
+    entities/builder_buoyancy_solver.cpp
+    entities/builder_buoyancy_solver.h
     entities/builder_hinge.cpp
     entities/builder_hinge.h
     entities/builder_rope.cpp
@@ -2756,6 +2760,8 @@ if(SERVER)
     entities/builder_seat.h
     entities/builder_signal.cpp
     entities/builder_signal.h
+    entities/builder_slider.cpp
+    entities/builder_slider.h
     entities/builder_thruster.cpp
     entities/builder_thruster.h
     entities/builder_wire.cpp
@@ -2793,7 +2799,9 @@ if(SERVER)
     entities/pickup.cpp
     entities/pickup.h
     entities/physical_block.cpp
+    entities/physical_block_box2d.cpp
     entities/physical_block.h
+    entities/physical_block_utils.h
     entities/previewable_entity.cpp
     entities/previewable_entity.h
     entities/plasma.cpp
@@ -2814,6 +2822,7 @@ if(SERVER)
     gamemodes/mod.h
     gamemodes/builder.cpp
     gamemodes/builder.h
+    gamemodes/builder_signal_network.cpp
     gamemodes/breaking.cpp
     gamemodes/breaking.h
 
